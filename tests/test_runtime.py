@@ -1,0 +1,379 @@
+"""第 2 层运行时:错误路径、异步语义、内存。"""
+import gc
+
+import numpy as np
+import pytest
+
+from opencuda import layer2_runtime as rt
+
+SAXPY = rt.load_module("saxpy.metal").kernel("saxpy")
+
+
+def test_device_name():
+    assert "Apple" in rt.device_name()
+
+
+# ------------------------------------------------------------------ 编译
+
+def test_compile_error_carries_compiler_text():
+    with pytest.raises(rt.CompileError) as info:
+        rt.compile("kernel void broken(device float* x [[buffer(0)]]) { x[0] = undefined_name; }", "broken.metal")
+    message = str(info.value)
+    assert "broken.metal" in message
+    assert "undefined_name" in message and "error" in message   # Metal 编译器的原文
+
+
+def test_kernel_name_missing():
+    with pytest.raises(LookupError) as info:
+        rt.load_module("elementwise.metal").kernel("sub")
+    assert "'sub'" in str(info.value)
+    assert "add" in str(info.value) and "relu" in str(info.value)   # 告诉你有哪些
+
+
+def test_kernel_cache():
+    module = rt.load_module("elementwise.metal")
+    assert module is rt.load_module("elementwise.metal")
+    assert module.kernel("add") is module.kernel("add")
+
+
+def test_language_version():
+    """不设语言版本时用 Metal 的默认版本(本机 2.3),Metal 4 的 MPP 头文件不存在,matmul_mpp.metal 编不过;
+    传 LANGUAGE_VERSION_4_0 才行。同一个文件按不同版本编出来的结果分开缓存。"""
+    with pytest.raises(rt.CompileError, match="'mpp'"):
+        rt.load_module("matmul_mpp.metal")
+    v4 = rt.load_module("matmul_mpp.metal", rt.LANGUAGE_VERSION_4_0)
+    assert v4 is rt.load_module("matmul_mpp.metal", rt.LANGUAGE_VERSION_4_0)
+    assert rt.load_module("saxpy.metal") is not rt.load_module("saxpy.metal", rt.LANGUAGE_VERSION_4_0)
+    version = {}
+    for language in (None, rt.LANGUAGE_VERSION_4_0):   # kernel 把编译器看到的 __METAL_VERSION__ 写出来
+        out = rt.malloc(4)
+        rt.compile("kernel void v(device uint* out [[buffer(0)]]) { out[0] = __METAL_VERSION__; }",
+                   "v.metal", language).kernel("v").launch(1, 1, out)
+        version[language] = int(rt.to_host(out, np.uint32, 1)[0])
+    assert version[rt.LANGUAGE_VERSION_4_0] == 400 and version[None] < 400
+
+
+def test_buffer_indices_must_be_contiguous():
+    module = rt.compile("kernel void gap(device float* a [[buffer(0)]], device float* b [[buffer(2)]]) {}")
+    with pytest.raises(rt.CompileError, match="连续编号"):
+        module.kernel("gap")
+
+
+def test_non_buffer_params_rejected():
+    """[[threadgroup(0)]] 参数 launch 不会给它分配内存,不拒绝的话 kernel 一跑就越界。只编译,不 launch。"""
+    module = rt.compile("kernel void tg(device float* y [[buffer(0)]], threadgroup float* t [[threadgroup(0)]],"
+                        " uint i [[thread_position_in_grid]]) { t[i] = 1.0f; y[i] = t[0]; }")
+    with pytest.raises(rt.CompileError, match="函数体里声明"):
+        module.kernel("tg")
+
+
+# ------------------------------------------------------------------ launch 参数检查
+
+def _saxpy_args(n=4):
+    return rt.to_device(np.ones(n, np.float32)), rt.to_device(np.zeros(n, np.float32))
+
+
+@pytest.mark.parametrize("bad_a, needle", [
+    (np.float64(2.0), "fp64"),
+    (2.0, "fp64"),
+    (2, "Python int"),
+    (np.int32(2), "float"),          # 类型和 kernel 声明对不上
+    (np.ones(4, np.float32), "to_device"),
+])
+def test_launch_rejects_bad_scalar(bad_a, needle):
+    dx, dy = _saxpy_args()
+    with pytest.raises(TypeError, match=needle):
+        SAXPY.launch(1, 4, np.uint32(4), bad_a, dx, dy)
+
+
+def test_launch_rejects_python_int_for_n():
+    dx, dy = _saxpy_args()
+    with pytest.raises(TypeError, match="np.uint32"):
+        SAXPY.launch(1, 4, 4, np.float32(1.0), dx, dy)
+
+
+def test_launch_wrong_arg_count():
+    dx, dy = _saxpy_args()
+    with pytest.raises(TypeError, match="4 个参数"):
+        SAXPY.launch(1, 4, np.uint32(4), dx, dy)
+
+
+def test_scalar_rejected_where_kernel_writes():
+    """y 是 kernel 要写的 device 指针。传标量的话 GPU 会往 setBytes 的 4 字节临时拷贝里写出界。
+    参数在录命令之前就查完了,所以这里不会真的 launch。"""
+    dx, _ = _saxpy_args()
+    with pytest.raises(TypeError, match="只能传 DeviceBuffer"):
+        SAXPY.launch(1, 4, np.uint32(4), np.float32(1.0), dx, np.float32(0.0))
+
+
+@pytest.mark.parametrize("block", [2048, (64, 32), (16, 16, 8)])
+def test_block_too_large(block):
+    dx, dy = _saxpy_args()
+    with pytest.raises(ValueError, match="maxTotalThreadsPerThreadgroup"):
+        SAXPY.launch(1, block, np.uint32(4), np.float32(1.0), dx, dy)
+
+
+@pytest.mark.parametrize("grid", [0, (1, 2, 3, 4), (2, -1), 2**32, "4",
+                                  1000 / 256,      # 把 // 写成 / 得到 float,不能悄悄截成 3
+                                  (1000 / 256,)])
+def test_bad_grid(grid):
+    dx, dy = _saxpy_args()
+    with pytest.raises(ValueError, match="整数"):
+        SAXPY.launch(grid, 32, np.uint32(4), np.float32(1.0), dx, dy)
+
+
+class _InjectedError(Exception):
+    pass
+
+
+def test_error_while_encoding_does_not_kill_process(monkeypatch):
+    """录命令中途抛异常时,encoder 也必须 endEncoding,否则 Metal 释放它时 abort 整个进程。
+    这里让绑标量那一步抛异常:发生在 dispatch 之前,command buffer 不会 commit,GPU 收不到任何东西。"""
+    dx, dy = _saxpy_args(256)
+
+    def boom(array):
+        raise _InjectedError()
+    monkeypatch.setattr(rt._metal, "address_of", boom)
+    with pytest.raises(_InjectedError):
+        SAXPY.launch(1, 256, np.uint32(256), np.float32(1.0), dx, dy)
+    monkeypatch.undo()
+    gc.collect()
+    SAXPY.launch(1, 256, np.uint32(256), np.float32(1.0), dx, dy)   # 运行时还能用
+    np.testing.assert_array_equal(rt.to_host(dy, np.float32, 256), 1.0)
+
+
+def test_malloc_needs_int():
+    with pytest.raises(TypeError):
+        rt.malloc(1.5)
+
+
+def test_float64_rejected_by_memcpy():
+    with pytest.raises(TypeError, match="float64"):
+        rt.to_device(np.ones(4))
+    buf = rt.malloc(64)
+    with pytest.raises(TypeError, match="float64"):
+        rt.memcpy_htod(buf, np.ones(4))
+    with pytest.raises(TypeError, match="float64"):
+        rt.memcpy_dtoh(np.empty(4), buf)
+
+
+@pytest.mark.parametrize("array, needle", [
+    (np.arange(4), "int64"),                  # np.arange 默认 int64,当 float 读就是垃圾
+    (np.ones(4, np.complex128), "fp64"),
+    (np.ones(4, bool), "bool"),
+])
+def test_only_project_dtypes_accepted(array, needle):
+    with pytest.raises(TypeError, match=needle):
+        rt.to_device(array)
+
+
+def test_uint8_round_trip():
+    raw = np.arange(10, dtype=np.uint8)   # MNIST 原始文件就是 uint8
+    np.testing.assert_array_equal(rt.to_host(rt.to_device(raw), np.uint8, 10), raw)
+
+
+def test_float16_round_trip():
+    """float16 给 half 输入的矩阵乘(mpp_half)装临时数据用。每个元素 2 字节。"""
+    x = np.array([0.5, -2.0, 65504.0, 6e-8, -0.0], np.float16)   # 6e-8 是 half 最小的非规格化数
+    buf = rt.to_device(x)
+    assert buf.nbytes == 10
+    np.testing.assert_array_equal(rt.to_host(buf, np.float16, 5).view(np.uint16), x.view(np.uint16))
+    np.testing.assert_array_equal(buf.view(np.float16, 5).view(np.uint16), x.view(np.uint16))
+
+
+def test_copy_too_large():
+    buf = rt.malloc(8)
+    with pytest.raises(ValueError):
+        rt.memcpy_htod(buf, np.ones(4, np.float32))
+
+
+# ------------------------------------------------------------------ 异步语义
+
+def test_dependent_launches_run_in_order():
+    """连续 launch 100 次互相依赖的 SAXPY,中间不同步。
+
+    交替做 y += x 和 x += (-1)·y。这两个线性变换不可交换:如果 GPU 不按提交顺序执行,
+    或者相邻两次互相踩了数据,结果都会不一样。数值始终是小整数,float32 精确表示,
+    所以可以要求逐位相等。
+    """
+    n = 10007
+    x0 = (np.arange(n) % 13 - 6).astype(np.float32)
+    y0 = (np.arange(n) % 7 - 3).astype(np.float32)
+    dx, dy = rt.to_device(x0), rt.to_device(y0)
+    x, y = x0.copy(), y0.copy()
+    N = np.uint32(n)
+    for step in range(100):
+        if step % 2 == 0:
+            SAXPY.launch((n + 255) // 256, 256, N, np.float32(1.0), dx, dy)    # y = 1·x + y
+            y = x + y
+        else:
+            SAXPY.launch((n + 255) // 256, 256, N, np.float32(-1.0), dy, dx)   # x = -1·y + x
+            x = x - y
+    rt.synchronize()
+    np.testing.assert_array_equal(dx.view(np.float32, n), x)
+    np.testing.assert_array_equal(dy.view(np.float32, n), y)
+
+
+def test_htod_waits_for_earlier_kernel():
+    """cudaMemcpy 的语义:H2D 拷贝排在之前的 kernel 后面。kernel 必须读到旧数据。"""
+    n = 1 << 20
+    dx = rt.to_device(np.ones(n, np.float32))
+    dy = rt.to_device(np.zeros(n, np.float32))
+    SAXPY.launch(n // 256, 256, np.uint32(n), np.float32(1.0), dx, dy)
+    rt.memcpy_htod(dx, np.full(n, 100.0, np.float32))   # 紧接着改 x
+    np.testing.assert_array_equal(rt.to_host(dy, np.float32, n), 1.0)
+
+
+def test_write_waits_for_earlier_read():
+    """SGD 原地更新参数靠这一条:前一个 kernel 还在读的 buffer,后一个 kernel 要写,写得等读完
+    (MTLHazardTrackingMode.tracked 文档:"Delay write operations until all previous read operations finish")。
+
+    先 launch 一个读 B 的大矩阵乘(要跑一阵),紧接着 launch 一个把 B 整体加 1000 的 saxpy。
+    saxpy 要是没等矩阵乘读完,C 里就会混进新的 B。数值都是小整数,float32 精确表示,所以逐位比较。
+    """
+    n = 1024
+    A = (np.arange(n * n) % 5 - 2).astype(np.float32).reshape(n, n)
+    B = (np.arange(n * n) % 3 - 1).astype(np.float32).reshape(n, n)
+    dA, dB, C = rt.to_device(A), rt.to_device(B), rt.malloc(4 * n * n)
+    matmul = rt.load_module("matmul_naive.metal").kernel("matmul_naive")
+    matmul.launch((n // 16, n // 16), (16, 16), np.uint32(n), np.uint32(n), np.uint32(n), dA, dB, C)
+    SAXPY.launch(n * n // 256, 256, np.uint32(n * n), np.float32(1000.0), rt.to_device(np.ones(n * n, np.float32)), dB)
+    with np.errstate(all="ignore"):   # 本机 numpy 的 Accelerate matmul 会报假的浮点警告,见 test_kernels
+        want = A.astype(np.float64) @ B.astype(np.float64)
+    np.testing.assert_array_equal(rt.to_host(C, np.float32, (n, n)), want)
+    np.testing.assert_array_equal(rt.to_host(dB, np.float32, (n, n)), B + 1000)
+
+
+def test_command_buffer_keeps_its_buffers_alive():
+    """kernel 还没跑完就把输入的引用全丢掉(第 4 层天天这么干)。Metal 文档:commandBuffer() 建的
+    command buffer 对用到的资源持有强引用(retainedReferences = YES),在 GPU 上跑完才放。"""
+    n = 1 << 22
+    dx, dy = rt.to_device(np.ones(n, np.float32)), rt.to_device(np.zeros(n, np.float32))
+    launch = SAXPY.launch(n // 256, 256, np.uint32(n), np.float32(1.0), dx, dy)
+    assert launch._command_buffer.retainedReferences()
+    rt.free(dx)
+    del dx, launch
+    gc.collect()
+    np.testing.assert_array_equal(rt.to_host(dy, np.float32, n), 1.0)
+
+
+def test_launch_blocks_at_64_in_flight():
+    """一个 queue 最多 64 个未完成的 command buffer(MTLDevice.newCommandQueue 文档),到了上限
+    commandBuffer() 阻塞,等 GPU 做完一个再返回。顶到之后只是阻塞,不会死锁:hazard tracking
+    只让后面的等前面的,最早提交的那个总能跑完。
+
+    要让在途数涨上去,每次 launch 得让 GPU 跑得比 CPU 录命令慢,但不必占很多内存:16×16 的矩阵乘,
+    K = 4096,只有一个 block,每个线程串行循环 4096 次(本机约 0.8 ms;CPU 录一个只要几十微秒)。
+    矩阵乘和 saxpy 交替:matmul 写 C,saxpy 把 C 加进 total,下一个 matmul 要等 saxpy 读完 C 才能写。
+    全是 1,所以 C 的每个元素正好是 K,total 正好是 100·K,float32 精确表示,逐位比较。
+    在途数能不能顶到 64 取决于时序,不断言;只断言没卡死、结果对、没超过 64。
+    """
+    K, steps = 4096, 100
+    A, B = rt.to_device(np.ones(16 * K, np.float32)), rt.to_device(np.ones(K * 16, np.float32))
+    C, total = rt.malloc(4 * 256), rt.to_device(np.zeros(256, np.float32))
+    matmul = rt.load_module("matmul_naive.metal").kernel("matmul_naive")
+    peak = 0
+    for _ in range(steps):
+        matmul.launch(1, (16, 16), np.uint32(16), np.uint32(16), np.uint32(K), A, B, C)
+        peak = max(peak, len(rt._in_flight))
+        SAXPY.launch(1, 256, np.uint32(256), np.float32(1.0), C, total)
+        peak = max(peak, len(rt._in_flight))
+    np.testing.assert_array_equal(rt.to_host(total, np.float32, 256), steps * K)
+    assert 1 <= peak <= 64
+
+
+def test_in_flight_list_stays_bounded():
+    dx, dy = _saxpy_args(256)
+    for _ in range(300):
+        SAXPY.launch(1, 256, np.uint32(256), np.float32(0.0), dx, dy)
+    assert len(rt._in_flight) < 100   # 已结束的都被摘掉了,远小于 300
+    rt.synchronize()
+    assert rt._in_flight == []
+
+
+class _FailedCommandBuffer:
+    """假的、以 error 结束的 command buffer。真让 GPU 出错(野指针、死循环)有把机器搞挂的风险,
+    所以这里只验证运行时的记账:出错的会被记下,到 synchronize() 时报出来,报完清掉。"""
+
+    def waitUntilCompleted(self):
+        pass
+
+    def status(self):
+        return 5   # MTLCommandBufferStatusError
+
+    def error(self):
+        return None
+
+
+def test_kernel_error_reported_at_next_sync():
+    dx, dy = _saxpy_args()
+    rt._in_flight.append(_FailedCommandBuffer())
+    SAXPY.launch(1, 4, np.uint32(4), np.float32(1.0), dx, dy)   # launch 本身不报,照常排队
+    with pytest.raises(rt.KernelError):
+        rt.synchronize()
+    rt.synchronize()   # 报过一次就清掉了
+    # memcpy 也会先同步,所以也会报出之前的异步错误,和 cudaMemcpy 一样
+    rt._in_flight.append(_FailedCommandBuffer())
+    with pytest.raises(rt.KernelError):
+        rt.to_host(dy, np.float32, 4)
+    rt.synchronize()
+
+
+def test_elapsed_ms_reports_error_once():
+    failed = _FailedCommandBuffer()
+    rt._in_flight.append(failed)
+    with pytest.raises(rt.KernelError):
+        rt.Launch(failed).elapsed_ms()
+    rt.synchronize()   # elapsed_ms 已经报过,这里不再报
+    with pytest.raises(rt.KernelError):
+        rt.Launch(failed).elapsed_ms()   # 再问一次还是报错,不会返回一个假的耗时
+
+
+def test_elapsed_ms():
+    n = 1 << 20
+    dx, dy = rt.to_device(np.ones(n, np.float32)), rt.to_device(np.zeros(n, np.float32))
+    launch = SAXPY.launch(n // 256, 256, np.uint32(n), np.float32(1.0), dx, dy)
+    ms = launch.elapsed_ms()
+    start, end = launch.gpu_times()   # bench 用绝对时刻算几次 launch 的并集
+    assert 0.0 < ms < 1000.0 and ms == pytest.approx((end - start) * 1e3)
+
+
+# ------------------------------------------------------------------ 内存
+
+def test_malloc_free_does_not_leak():
+    gc.collect()
+    rt.synchronize()
+    before = rt.memory_allocated()
+    for _ in range(200):
+        rt.free(rt.malloc(1 << 20))
+    gc.collect()
+    assert rt.memory_allocated() - before < (4 << 20)   # 漏一个就是 1 MB,两百个就是 200 MB
+
+
+def test_view_is_zero_copy_and_outlives_free():
+    gc.collect()
+    rt.synchronize()
+    before = rt.memory_allocated()
+    buf = rt.malloc(4 << 20)
+    v = buf.view(np.float32, 8)
+    v[:] = np.arange(8, dtype=np.float32)
+    np.testing.assert_array_equal(rt.to_host(buf, np.float32, 8), np.arange(8))   # 写视图就是写 buffer
+    rt.free(buf)
+    with pytest.raises(ValueError, match="free"):
+        rt.to_host(buf, np.float32, 8)
+    with pytest.raises(ValueError, match="free"):
+        rt.free(buf)
+    gc.collect()
+    assert rt.memory_allocated() - before >= (4 << 20)   # 视图拿着底层内存,free 之后还没还
+    assert v.sum() == 28.0
+    del v
+    gc.collect()
+    assert rt.memory_allocated() - before < (1 << 20)    # 视图没了,内存才真正还回去
+
+
+def test_view_bounds():
+    buf = rt.malloc(16)
+    with pytest.raises(ValueError):
+        buf.view(np.float32, 5)
+    with pytest.raises(TypeError, match="float64"):
+        buf.view(np.float64, 2)

@@ -1,0 +1,133 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1472" viewBox="0 0 1280 1472" role="img" aria-labelledby="t">
+<title id="t">Matrix-multiply ladder on the Apple M5 Max: the same N = 2048 matmul written eight ways, from 1,107 GFLOP/s (level 1, naive) to 32,581 (level 7, mpp_half), with MLX and numpy as reference points.</title>
+<desc>Horizontal bar chart, GFLOP/s for C = A·B with square N = 2048 matrices on the Apple M5 Max GPU, same timing for every bar (wall clock of 20 calls submitted back to back, divided by 20). Level 0 uncoalesced: 657 (slowest-fastest batch 645-667), ×0.6 naive. Level 1 naive: 1,107 (slowest-fastest batch 1,107-1,108), ×1.0 naive. Level 2 smem: 2,504 (slowest-fastest batch 2,504-2,505), ×2.3 naive. Level 3 reg1d: 3,923 (slowest-fastest batch 3,907-3,934), ×3.5 naive. Level 4 reg2d: 6,168 (slowest-fastest batch 6,159-6,175), ×5.6 naive. Level 5 simdgroup: 8,112 (slowest-fastest batch 8,032-8,176), ×7.3 naive. Level 6 mpp: 12,306 (slowest-fastest batch 12,291-12,320), ×11.1 naive. Level 7 mpp_half: 32,581 (slowest-fastest batch 32,083-32,898), ×29.4 naive. Reference MLX (GPU): 11,884 (slowest-fastest batch 10,960-12,121), ×10.7 naive. Reference numpy (CPU): 2,489 (slowest-fastest batch 2,485-2,494), ×2.2 naive. Level 0 is a deliberately bad anti-example. mpp_half includes converting A and B to half; that it uses the Neural Accelerators is inferred from its throughput, not observed.</desc>
+<style>
+.sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.tx { fill: #ecece8; }
+.mu { fill: #9b9a94; }
+.clay { fill: #d97757; }
+.sage { fill: #9bb07c; }
+.eyebrow { font-size: 22px; letter-spacing: 4px; }
+.title { font-weight: 700; letter-spacing: -1.5px; }
+.tag { font-size: 28px; }
+.node { font-size: 24px; font-weight: 600; }
+.sub { font-size: 22px; }
+.cap { font-size: 22px; }
+.small { font-size: 20px; }
+.num { font-variant-numeric: tabular-nums; }
+
+.h1 { font-size: 32px; font-weight: 700; letter-spacing: -0.5px; }
+.h2 { font-size: 21px; }
+.sec { font-size: 18px; letter-spacing: 3px; }
+.lname { font-size: 22px; }
+.val { font-size: 22px; }
+.idea { font-size: 20px; }
+.foot { font-size: 18px; }
+.b { font-weight: 600; }
+</style>
+<rect x="0.5" y="0.5" width="1279" height="1471" rx="20" fill="#181818" stroke="#2f2f2f" stroke-width="1"/>
+<text class="sans h1 tx" x="48" y="72">Matrix multiply on the Apple M5 Max GPU, eight ways</text>
+<text class="sans h2 mu" x="48" y="108">C = A·B, square N = 2048 · GFLOP/s, longer is faster · ×N = speed relative to level 1 (naive) · one timing method for every bar</text>
+<circle cx="54" cy="144" r="6" fill="#d97757"/>
+<text class="sans small mu" x="70" y="150">ladder level (this repo)</text>
+<circle cx="316" cy="144" r="6" fill="#5a5955"/>
+<text class="sans small mu" x="332" y="150">anti-example</text>
+<circle cx="496" cy="144" r="6" fill="#9bb07c"/>
+<text class="sans small mu" x="512" y="150">reference point, not a ladder level</text>
+<text class="mono sec mu" x="48" y="210">ANTI-EXAMPLE · WHAT NOT TO DO</text>
+<g><title>Level 0 · uncoalesced · 657 GFLOP/s, median of 6 batches (slowest–fastest 645–667) · ×0.6 naive · by GPU time: 658</title>
+<rect x="40" y="228" width="1200" height="86" fill="#181818" fill-opacity="0"/>
+<text class="mono lname mu num" x="48" y="253">0</text>
+<text class="mono lname mu" x="78" y="253">uncoalesced</text>
+<path d="M264.0 236.0 H275.2 A4.0 4.0 0 0 1 279.2 240.0 V252.0 A4.0 4.0 0 0 1 275.2 256.0 H264.0 Z" fill="#5a5955"/>
+<text class="sans val tx" x="293.2" y="253"><tspan class="b">657</tspan><tspan class="mu"> ×0.6</tspan></text>
+<text class="sans idea mu" x="264" y="286">Same as level 1 with the thread layout flipped: threads side by side</text>
+<text class="sans idea mu" x="264" y="312">read memory far apart. A deliberately bad example, not a starting point.</text>
+</g>
+<text class="mono sec mu" x="48" y="358">THE LADDER · EACH LEVEL ADDS ONE IDEA</text>
+<g><title>Level 1 · naive · 1,107 GFLOP/s, median of 6 batches (slowest–fastest 1,107–1,108) · ×1.0 naive · by GPU time: 1,109</title>
+<rect x="40" y="376" width="1200" height="60" fill="#181818" fill-opacity="0"/>
+<text class="mono lname mu num" x="48" y="401">1</text>
+<text class="mono lname tx" x="78" y="401">naive</text>
+<path d="M264.0 384.0 H285.6 A4.0 4.0 0 0 1 289.6 388.0 V400.0 A4.0 4.0 0 0 1 285.6 404.0 H264.0 Z" fill="#d97757"/>
+<text class="sans val tx" x="303.6" y="401"><tspan class="b">1,107</tspan><tspan class="mu"> ×1.0 baseline</tspan></text>
+<text class="sans idea mu" x="264" y="434">One thread per output; threads side by side read memory side by side.</text>
+</g>
+<g><title>Level 2 · smem · 2,504 GFLOP/s, median of 6 batches (slowest–fastest 2,504–2,505) · ×2.3 naive · by GPU time: 2,509</title>
+<rect x="40" y="458" width="1200" height="60" fill="#181818" fill-opacity="0"/>
+<text class="mono lname mu num" x="48" y="483">2</text>
+<text class="mono lname tx" x="78" y="483">smem</text>
+<path d="M264.0 466.0 H317.8 A4.0 4.0 0 0 1 321.8 470.0 V482.0 A4.0 4.0 0 0 1 317.8 486.0 H264.0 Z" fill="#d97757"/>
+<text class="sans val tx" x="335.8" y="483"><tspan class="b">2,504</tspan><tspan class="mu"> ×2.3</tspan></text>
+<text class="sans idea mu" x="264" y="516">Each group first copies 32×32 tiles into fast on-chip memory and shares them.</text>
+</g>
+<g><title>Level 3 · reg1d · 3,923 GFLOP/s, median of 6 batches (slowest–fastest 3,907–3,934) · ×3.5 naive · by GPU time: 3,948</title>
+<rect x="40" y="540" width="1200" height="60" fill="#181818" fill-opacity="0"/>
+<text class="mono lname mu num" x="48" y="565">3</text>
+<text class="mono lname tx" x="78" y="565">reg1d</text>
+<path d="M264.0 548.0 H350.6 A4.0 4.0 0 0 1 354.6 552.0 V564.0 A4.0 4.0 0 0 1 350.6 568.0 H264.0 Z" fill="#d97757"/>
+<text class="sans val tx" x="368.6" y="565"><tspan class="b">3,923</tspan><tspan class="mu"> ×3.5</tspan></text>
+<text class="sans idea mu" x="264" y="598">Each thread computes 8 outputs, so every value it loads is used 8 times.</text>
+</g>
+<g><title>Level 4 · reg2d · 6,168 GFLOP/s, median of 6 batches (slowest–fastest 6,159–6,175) · ×5.6 naive · by GPU time: 6,194</title>
+<rect x="40" y="622" width="1200" height="60" fill="#181818" fill-opacity="0"/>
+<text class="mono lname mu num" x="48" y="647">4</text>
+<text class="mono lname tx" x="78" y="647">reg2d</text>
+<path d="M264.0 630.0 H402.5 A4.0 4.0 0 0 1 406.5 634.0 V646.0 A4.0 4.0 0 0 1 402.5 650.0 H264.0 Z" fill="#d97757"/>
+<text class="sans val tx" x="420.5" y="647"><tspan class="b">6,168</tspan><tspan class="mu"> ×5.6</tspan></text>
+<text class="sans idea mu" x="264" y="680">Each thread computes a 4×4 block of outputs.</text>
+</g>
+<g><title>Level 5 · simdgroup · 8,112 GFLOP/s, median of 6 batches (slowest–fastest 8,032–8,176) · ×7.3 naive · by GPU time: 8,154</title>
+<rect x="40" y="704" width="1200" height="60" fill="#181818" fill-opacity="0"/>
+<text class="mono lname mu num" x="48" y="729">5</text>
+<text class="mono lname tx" x="78" y="729">simdgroup</text>
+<path d="M264.0 712.0 H447.4 A4.0 4.0 0 0 1 451.4 716.0 V728.0 A4.0 4.0 0 0 1 447.4 732.0 H264.0 Z" fill="#d97757"/>
+<text class="sans val tx" x="465.4" y="729"><tspan class="b">8,112</tspan><tspan class="mu"> ×7.3</tspan></text>
+<text class="sans idea mu" x="264" y="762">32 threads make one 8×8 matrix multiply-accumulate call together (CUDA: wmma).</text>
+</g>
+<g><title>Level 6 · mpp · 12,306 GFLOP/s, median of 6 batches (slowest–fastest 12,291–12,320) · ×11.1 naive · by GPU time: 12,395</title>
+<rect x="40" y="786" width="1200" height="60" fill="#181818" fill-opacity="0"/>
+<text class="mono lname mu num" x="48" y="811">6</text>
+<text class="mono lname tx" x="78" y="811">mpp</text>
+<path d="M264.0 794.0 H544.3 A4.0 4.0 0 0 1 548.3 798.0 V810.0 A4.0 4.0 0 0 1 544.3 814.0 H264.0 Z" fill="#d97757"/>
+<text class="sans val tx" x="562.3" y="811"><tspan class="b">12,306</tspan><tspan class="mu"> ×11.1</tspan></text>
+<text class="sans idea mu" x="264" y="844">Metal 4's matmul2d: name the tile of C to compute, the library does the rest.</text>
+</g>
+<g><title>Level 7 · mpp_half · 32,581 GFLOP/s, median of 6 batches (slowest–fastest 32,083–32,898) · ×29.4 naive · by GPU time: 33,477</title>
+<rect x="40" y="868" width="1200" height="86" fill="#181818" fill-opacity="0"/>
+<text class="mono lname mu num" x="48" y="893">7</text>
+<text class="mono lname tx" x="78" y="893">mpp_half</text>
+<path d="M264.0 876.0 H1012.7 A4.0 4.0 0 0 1 1016.7 880.0 V892.0 A4.0 4.0 0 0 1 1012.7 896.0 H264.0 Z" fill="#d97757"/>
+<g stroke="#ecece8" stroke-width="2" stroke-linecap="round"><line x1="1005.2" y1="886.0" x2="1024.0" y2="886.0"/><line x1="1005.2" y1="878.0" x2="1005.2" y2="894.0"/><line x1="1024.0" y1="878.0" x2="1024.0" y2="894.0"/></g>
+<text class="sans val tx" x="1038.0" y="893"><tspan class="b">32,581</tspan><tspan class="mu"> ×29.4*</tspan></text>
+<text class="sans idea mu" x="264" y="926">Level 6 on half-precision copies of A and B (conversion time included).</text>
+<text class="sans idea mu" x="264" y="952">The jump suggests M5's Neural Accelerators are used: inferred*, not observed.</text>
+</g>
+<text class="mono sec mu" x="48" y="998">REFERENCE POINTS · OTHER SOFTWARE, SAME TIMING</text>
+<g><title>Reference · MLX (GPU) · 11,884 GFLOP/s, median of 6 batches (slowest–fastest 10,960–12,121) · ×10.7 naive</title>
+<rect x="40" y="1016" width="1200" height="60" fill="#181818" fill-opacity="0"/>
+<text class="mono lname tx" x="78" y="1041">MLX (GPU)</text>
+<path d="M264.0 1024.0 H534.5 A4.0 4.0 0 0 1 538.5 1028.0 V1040.0 A4.0 4.0 0 0 1 534.5 1044.0 H264.0 Z" fill="#9bb07c"/>
+<g stroke="#ecece8" stroke-width="2" stroke-linecap="round"><line x1="517.2" y1="1034.0" x2="544.0" y2="1034.0"/><line x1="517.2" y1="1026.0" x2="517.2" y2="1042.0"/><line x1="544.0" y1="1026.0" x2="544.0" y2="1042.0"/></g>
+<text class="sans val tx" x="558.0" y="1041"><tspan class="b">11,884</tspan><tspan class="mu"> ×10.7</tspan></text>
+<text class="sans idea mu" x="264" y="1074">mx.matmul in Apple's MLX 0.29.3, on the same GPU.</text>
+</g>
+<g><title>Reference · numpy (CPU) · 2,489 GFLOP/s, median of 2 batches (slowest–fastest 2,485–2,494) · ×2.2 naive</title>
+<rect x="40" y="1098" width="1200" height="60" fill="#181818" fill-opacity="0"/>
+<text class="mono lname tx" x="78" y="1123">numpy (CPU)</text>
+<path d="M264.0 1106.0 H317.5 A4.0 4.0 0 0 1 321.5 1110.0 V1122.0 A4.0 4.0 0 0 1 317.5 1126.0 H264.0 Z" fill="#9bb07c"/>
+<text class="sans val tx" x="335.5" y="1123"><tspan class="b">2,489</tspan><tspan class="mu"> ×2.2</tspan></text>
+<text class="sans idea mu" x="264" y="1156">np.matmul in numpy 2.0.2, on the CPU through Apple Accelerate.</text>
+</g>
+<line x1="48" y1="1206" x2="1232" y2="1206" stroke="#2f2f2f" stroke-width="1"/>
+<text class="sans foot mu" x="48" y="1242">Apple M5 Max (Mac17,14) · macOS 27.2.1 · measured 2026-12-03 · N = 2048, A, B, C float32 in memory · GFLOP/s = 2N³ ÷ time.</text>
+<text class="sans foot mu" x="48" y="1269">Timing, the same for every bar: 20 calls submitted back to back, one wait at the end, wall clock ÷ 20.</text>
+<text class="sans foot mu" x="48" y="1296">For the eight levels this is 0.1–2.7% below their GPU time (the bench's main metric).</text>
+<text class="sans foot mu" x="48" y="1323">MLX's 20 calls are independent and may overlap on the GPU; this repo's all write one C and run one after another.</text>
+<text class="sans foot mu" x="48" y="1350">Bar = median of 6 batches (2 runs × 3). numpy is synchronous, so its batch is the mean of 20 timed calls (2 runs, 2 values).</text>
+<text class="sans foot mu" x="48" y="1377">Slowest–fastest batch: drawn on mpp_half and MLX (GPU); every other bar varies by at most 3.3%, too little to draw.</text>
+<text class="sans foot mu" x="48" y="1404">* mpp_half rounds A and B to half on the GPU, and its time includes that conversion.</text>
+<text class="sans foot mu" x="62" y="1431">Its use of the Neural Accelerators is inferred from its throughput, not observed: no system interface reports it.</text>
+</svg>
