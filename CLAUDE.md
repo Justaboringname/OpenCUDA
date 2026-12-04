@@ -148,4 +148,4 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 6. 强化学习：GPU 上并行的 CartPole 环境加 REINFORCE——已完成（2026-12-03，808 个测试）
 7. 去掉「课」的框架（用户要求）：示例文件名去课号、`playground/` 并进 `examples/`，README 按开源项目重组——已完成（2026-12-03）
 
-2026-12-03 用户同意以 MIT 许可证公开，仓库是 `github.com/Justaboringname/open-cuda`（分支 `main`）。横幅里的名字在 `assets/build/gen.py` 顶部的常量里。推送前照例扫一遍个人信息；之后的 commit 和 push 仍然要用户说了才做。对外的数字（2026-12-03 晚）：kernel 文件 18 个，方言测试覆盖 16 个文件 31 个 kernel，测试 808 个。
+2026-12-03 用户同意以 MIT 许可证公开，仓库是 `github.com/Justaboringname/OpenCUDA`（分支 `main`；2026-12-03 晚从 `open-cuda` 改名，旧地址会跳转）。横幅里的名字在 `assets/build/gen.py` 顶部的常量里。推送前照例扫一遍个人信息；之后的 commit 和 push 仍然要用户说了才做。对外的数字（2026-12-03 晚）：kernel 文件 18 个，方言测试覆盖 16 个文件 31 个 kernel，测试 808 个。
