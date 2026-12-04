@@ -11,7 +11,12 @@ CartPole-v1 的规则:每走一步奖励 1,杆偏离竖直超过 12° 或小车�
 reward_threshold 是 475。物理照 Gymnasium 的 CartPole-v1 写,对着它的源码核对过(本机没装 Gymnasium,没和它的输出
 对拍),用的是 float32,它用 float64。
 
-运行:python3 -I examples/cartpole.py [--envs 4096] [--updates 60] [--lr 1e-2] [--seed 0]
+矩阵乘默认用 mpp(Metal 4 的 matmul2d,全程 float32;要 macOS 26 以上,更老的系统加 --matmul naive)。反向里权重的梯度
+dW = Aᵀ·dC 要把所有环境、所有步(4096 × 500 = 2,048,000 行)加起来,naive 的写法一个线程顺着加两百万项,一次更新
+约 700 毫秒里它占了 600;换成 mpp 一次更新约 200 毫秒(2026-12-04,M5 Max)。两者只有求和的顺序不同,学到的策略一样好,
+打印的数字在末位上不同。
+
+运行:python3 -I examples/cartpole.py [--envs 4096] [--updates 60] [--lr 1e-2] [--seed 0] [--matmul mpp]
 """
 import argparse
 import os
@@ -21,6 +26,7 @@ import time
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # 让脚本找到 opencuda 包
+from opencuda.layer4_half import CHOICES, set_matmul                # 矩阵乘的后端
 from opencuda.layer4_nn import MLP                                  # 策略网络:4 → 64 → 2
 from opencuda.layer4_rl import MAX_STEPS, reinforce_loss, rollout   # 环境和 REINFORCE
 from opencuda.layer4_transformer import AdamW                       # torch.optim.AdamW
@@ -32,7 +38,10 @@ parser.add_argument("--lr", type=float, default=1e-2)
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--hidden", type=int, default=64, help="策略网络隐层的宽度")
 parser.add_argument("--discount", type=float, default=0.99, help="折扣 γ")
+parser.add_argument("--matmul", choices=[c for c in CHOICES if "half" not in c], default="mpp",
+                    help="矩阵乘的后端(默认 mpp;half 在两百万行上的梯度下溢没验证过,这里不给选)")
 args = parser.parse_args()
+set_matmul(args.matmul)
 N, T = args.envs, MAX_STEPS
 
 
@@ -47,7 +56,7 @@ policy = MLP([4, args.hidden, 2], seed=args.seed)
 opt = AdamW(policy.parameters(), lr=args.lr, weight_decay=0.0)   # weight_decay = 0 时就是 Adam
 rng = np.random.default_rng(args.seed)
 print(f"CartPole-v1:{N} 个环境并行,每局最多 {T} 步;策略网络 4 → {args.hidden} → 2(ReLU);"
-      f"AdamW(lr {args.lr},weight_decay 0),γ = {args.discount},{args.updates} 次更新,种子 {args.seed}")
+      f"AdamW(lr {args.lr},weight_decay 0),γ = {args.discount},{args.updates} 次更新,种子 {args.seed};矩阵乘用 {args.matmul}")
 
 best, steps_taken, begin = 0.0, 0.0, time.perf_counter()
 for update in range(1, args.updates + 1):
