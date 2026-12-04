@@ -6,6 +6,7 @@
 3. 第 4 层每个新运算:反向闭包收到任意的上游梯度 R,返回的输入梯度和 MLX 的 vjp(向量-雅可比积)对拍。
 4. 整个 GPT:同一组随机权重,loss 和每一个参数的梯度都和 MLX 写的参照实现对拍。这是最要紧的一条。
 5. AdamW 若干步和 numpy 对拍;过拟合一个小 batch;因果性;训练几十步不漏显存。
+6. 存取权重:存下再读回,参数、logits、接着训练一步都逐位相同;对不上的文件要拒绝。
 
 MLX 的参照全在 CPU 上用 float64 算(MLX 的 float64 只能在 CPU 上),所以误差基本只来自我们的 float32。
 MLX 只许出现在 tests/ 里;import 不到就 skip。
@@ -21,7 +22,7 @@ from opencuda import layer3_blas as blas
 from opencuda import layer3_transformer as lt
 from opencuda.layer4_autograd import Tensor, cross_entropy, no_grad
 from opencuda.layer4_transformer import (GPT, AdamW, add, add_position, bmm, causal_softmax, layer_norm,
-                                         merge_heads, one_hot, split_heads)
+                                         load_gpt, merge_heads, one_hot, save_gpt, split_heads)
 
 rng = np.random.default_rng(5)
 
@@ -573,3 +574,89 @@ def test_ops_check_shapes():
     np.testing.assert_array_equal(one_hot([2, 0], 3).numpy(), [[0, 0, 1], [1, 0, 0]])
     with pytest.raises(ValueError, match="编号"):   # -1 在 numpy 里是最后一列,不能悄悄放过
         one_hot([2, -1], 3)
+
+
+# ---------------------------------------------------------------- 存取权重
+
+def small_gpt_and_chars():
+    chars = sorted("\n abcdé中\x00")   # 换行、非 ASCII、汉字、NUL 都要原样存回来
+    return GPT(len(chars), 8, width=16, heads=2, layers=2, seed=4), chars
+
+
+def test_save_and_load_gpt_round_trip(tmp_path):
+    model, chars = small_gpt_and_chars()
+    opt = AdamW(model.parameters(), lr=1e-2)
+    idx = rng.integers(0, len(chars), (3, 8))
+    labels = Tensor.from_numpy(rng.integers(0, len(chars), 24).astype(np.uint32))
+    for _ in range(3):   # 先走几步,存下来的就不是初始化的值
+        cross_entropy(model(idx), labels).backward()
+        opt.step()
+    path = tmp_path / "weights"   # 不带 .npz:文件名要原样用,不许被悄悄补后缀
+    save_gpt(model, chars, path)
+    assert path.exists() and not (tmp_path / "weights.npz").exists()
+    loaded, loaded_chars = load_gpt(path)
+    assert loaded_chars == chars and loaded.config == model.config == (len(chars), 8, 16, 2, 2)
+    assert len(loaded.parameters()) == len(model.parameters())
+    for a, b in zip(model.parameters(), loaded.parameters()):
+        assert b.requires_grad and b.shape == a.shape
+        np.testing.assert_array_equal(a.numpy(), b.numpy())
+    with no_grad():   # 同样的输入,logits 逐位相同;短于 context 的输入也一样
+        for x in (idx, idx[:, :5]):
+            np.testing.assert_array_equal(model(x).numpy(), loaded(x).numpy())
+    # 读回来的模型能接着训练:两边各用一个新的 AdamW 走一步,参数仍然逐位相同
+    for m in (model, loaded):
+        fresh = AdamW(m.parameters(), lr=1e-2)
+        cross_entropy(m(idx), labels).backward()
+        fresh.step()
+    for a, b in zip(model.parameters(), loaded.parameters()):
+        np.testing.assert_array_equal(a.numpy(), b.numpy())
+
+
+def test_load_gpt_rejects_files_that_do_not_fit(tmp_path):
+    model, chars = small_gpt_and_chars()
+    good = tmp_path / "good.npz"
+    save_gpt(model, chars, good)
+    with np.load(good) as f:
+        arrays = {name: f[name] for name in f.files}
+
+    def rewritten(**changes):
+        path = tmp_path / "bad.npz"
+        kept = {k: v for k, v in {**arrays, **changes}.items() if v is not None}
+        with open(path, "wb") as f:
+            np.savez(f, **kept)
+        return path
+    with pytest.raises(ValueError, match="第 3 个参数"):   # 形状不对
+        load_gpt(rewritten(p3=arrays["p3"][:-1]))
+    with pytest.raises(ValueError, match="第 0 个参数"):   # 类型不对
+        load_gpt(rewritten(p0=arrays["p0"].astype(np.float64)))
+    with pytest.raises(ValueError, match="不是这个形状的 GPT"):   # 少一个参数
+        load_gpt(rewritten(p5=None))
+    with pytest.raises(ValueError, match="不是这个形状的 GPT"):   # 多一个数组
+        load_gpt(rewritten(extra=np.zeros(1, np.float32)))
+    with pytest.raises(ValueError, match="不是这个形状的 GPT"):   # 字符表和 vocab 对不上
+        load_gpt(rewritten(chars=arrays["chars"][:-1]))
+    with pytest.raises(ValueError, match="字符表有"):
+        save_gpt(model, chars[:-1], tmp_path / "never.npz")
+    assert not (tmp_path / "never.npz").exists()
+    load_gpt(rewritten())   # 原样重写的文件读得回来,说明上面拒绝的原因是改动,不是重写这一步
+
+
+def test_load_gpt_frees_the_buffers_it_replaces(tmp_path):
+    """load_gpt 先按随机初始化建模型,再把每个参数的 buffer 换成文件里的。换下来的那些要回收:
+    读完之后正好每个参数一块 buffer,删掉模型就一块不剩。关掉循环 GC,只靠引用计数。"""
+    model, chars = small_gpt_and_chars()
+    path = tmp_path / "w.npz"
+    save_gpt(model, chars, path)
+
+    def live_buffers():
+        return sum(isinstance(o, rt.DeviceBuffer) for o in gc.get_objects())
+    gc.collect()
+    gc.disable()
+    try:
+        before = live_buffers()
+        loaded, _ = load_gpt(path)
+        assert live_buffers() - before == len(loaded.parameters())
+        del loaded
+        assert live_buffers() == before
+    finally:
+        gc.enable()

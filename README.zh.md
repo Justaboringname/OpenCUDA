@@ -293,6 +293,14 @@ python3 -I examples/tiny_gpt.py --text data/philosophy.txt
 
 `data/philosophy.txt` 怎么来,见 [GPT 用的文本](#gpt-用的文本)。代码在 `examples/tiny_gpt.py`(训练脚本)、`opencuda/layer4_transformer.py`(模型)、`opencuda/layer3_transformer.py`(它底下的库函数),以及三个 kernel 文件 `attention.metal`、`layernorm.metal`、`adamw.metal`,每个 kernel 的讲解在这些文件的开头。
 
+训练完,权重存进 `examples/out/tiny_gpt.npz`(默认配置约 2.5 MB;`--save` 换地方,每次训练都会覆盖它)。之后不用再训练,读回来接着你给的开头往下写,生成 500 个字符约一秒:
+
+```sh
+python3 -I examples/tiny_gpt.py --load examples/out/tiny_gpt.npz --prompt "What is justice?"
+```
+
+读回来的权重和训练结束时逐位相同:同一个种子下,它写出的文字和训练完直接生成的一字不差。模型是接着往下写,不是回答问题;它只认训练文本里出现过的字符(这份文本是 81 个),`--prompt` 里有别的字符就报错。文件里是模型的形状、字符表和全部参数,不含优化器的状态。
+
 这一节会用到的几个词:
 
 - **字符级。** 模型的词表就是文本里出现过的字符,这份语料是 81 个。每个字符在模型眼里是 0 到 80 的一个编号,模型对下一个字符输出 81 个打分(*logits*)。
@@ -328,7 +336,7 @@ return self.head(self.ln_f(x))
 
 每个块是 pre-LN,和 GPT-2 一样:先 `x = x + 注意力(LN1(x))`,再 `x = x + MLP(LN2(x))`,MLP 是 Linear(C, 4C) → ReLU → Linear(4C, C)。
 
-- **参数。** `--text`、`--steps`(默认 3000)、`--lr`(峰值,默认 3e-3)、`--batch`、`--context`、`--width`、`--heads`、`--layers`、`--eval-every`(默认 500)、`--chars`(最后生成多少个字符,默认 500)、`--temperature`(默认 0.8)。
+- **参数。** `--text`、`--steps`(默认 3000)、`--lr`(峰值,默认 3e-3)、`--batch`、`--context`、`--width`、`--heads`、`--layers`、`--eval-every`(默认 500)、`--chars`(最后生成多少个字符,默认 500)、`--temperature`(默认 0.8)、`--seed`(生成时抽样的种子,默认 3)、`--prompt`(生成从这段文字接着写,不给就从一个换行开始)、`--save`(训练完权重存到哪,默认 `examples/out/tiny_gpt.npz`,给空字符串就不存)、`--load`(不训练,读存下的权重直接生成)。
 - **验证集怎么切。** 文本的前 90% 训练、后 10% 验证,按连续的一段切,不打乱。
 
 #### 注意力拆成普通的 kernel
@@ -352,7 +360,7 @@ return self.proj(merge_heads(bmm(weights, v), batch))      # (B·H, T, D) → [B
 
 #### GPT 部分加了什么
 
-7 个 kernel,放在 3 个文件里;第 3 层、第 4 层各一个文件;这 5 个文件共 696 行。其余都和 MNIST 网络共用:`Linear` 的矩阵乘和加 bias、残差连接的 `add`、ReLU、交叉熵,以及 LayerNorm 反向要用的 `column_sum`。下表里 CUDA 和 PyTorch 的对应照抄自 kernel 文件开头和 docstring,这些对照是对着官方文档核过的。
+7 个 kernel,放在 3 个文件里;第 3 层、第 4 层各一个文件;这 5 个文件共 726 行。其余都和 MNIST 网络共用:`Linear` 的矩阵乘和加 bias、残差连接的 `add`、ReLU、交叉熵,以及 LayerNorm 反向要用的 `column_sum`。下表里 CUDA 和 PyTorch 的对应照抄自 kernel 文件开头和 docstring,这些对照是对着官方文档核过的。
 
 | kernel(文件) | 做什么 | 对应 |
 |:--|:--|:--|
@@ -447,6 +455,7 @@ substance.
 - 第 4 层每个新运算的输出和反向,和 MLX 对拍,参照梯度由 MLX 的 vjp(向量-雅可比积)给出。
 - 整个 GPT:loss 和每一个参数的梯度,和一份独立写的、在 float64 下算的 MLX 参照实现对拍。最大误差(相对参照里最大的值)约 1e-6。key 那个 Linear 的 bias 单独检查,因为它的梯度在数学上恒为 0:给每个 key 加上同一个数,一整行打分都加上同一个量,softmax 对此不变。这是最要紧的一项测试,没装 MLX 就跳过。
 - AdamW 走若干步和 numpy 对拍;过拟合一个小 batch;检查每个位置都看不到后面的位置、一个 batch 里的序列互不影响;短训练不漏显存。
+- 存下权重再读回来:参数、logits、接着训练的一步都逐位相同;和模型对不上的文件会被拒绝。
 
 测试之外:
 
@@ -459,7 +468,7 @@ substance.
 - **一个线程管一整行。** `causal_softmax` 和 LayerNorm 的 kernel 都是一个线程管一整行,`bmm` 的写法和矩阵乘基准测试的第 1 级(`naive`)一样。T = 64、C = 128 时够用;行长到上千时,该换成一行一个 block、在 block 内归约。
 - **生成时每次从头算。** 每生成一个字符,模型都要把最近的一段字符(最多上下文那么长)重新算一遍;没有缓存之前的 key 和 value。
 - **一台机器,一份文本。** GPT 的数字全来自上面那台 M5 Max 和 `data/philosophy.txt`。
-- **不存中途的权重。** 脚本只留最后的权重,所以大配置收尾时的权重,在验证集那一段上不如第 4,000 步左右的时候。
+- **只存最后的权重。** 训练完存下的是收尾时的权重,不是中途最好的,所以大配置存下的权重,在验证集那一段上不如第 4,000 步左右的时候。
 
 ### 强化学习:4,096 个 CartPole 环境
 
@@ -831,7 +840,7 @@ python3 -m pytest tests -q
 MTL_DEBUG_LAYER=1 python3 -m pytest tests -q
 ```
 
-在测试机上,两条都报告 808 passed。第二条打开 Metal 的 API 校验层,便宜地再查一遍运行时对 Metal 的用法。
+在测试机上,两条都报告 811 passed。第二条打开 Metal 的 API 校验层,便宜地再查一遍运行时对 Metal 的用法。
 
 - **`test_kernels.py`** 每个 kernel 和 numpy 对拍,包括元素数不整除 block 的尺寸,以及 block 不是 2 的幂的情况。输出 buffer 后面带一段哨兵尾巴,kernel 越界写了就能抓到。
 - **`test_runtime.py`** 测错误路径、异步语义和内存。内存测试同时看 GPU 内存和还活着的 buffer 个数。

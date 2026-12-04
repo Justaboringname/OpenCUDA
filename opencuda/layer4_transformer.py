@@ -195,6 +195,7 @@ class GPT:
     def __init__(self, vocab, context, width=128, heads=4, layers=3, seed=0):
         rng = np.random.default_rng(seed)
         self.vocab, self.context = vocab, context
+        self.config = (vocab, context, width, heads, layers)   # save_gpt 存它,load_gpt 照它重建
         self.token_table = Tensor.from_numpy(rng.standard_normal((vocab, width)).astype(np.float32), requires_grad=True)
         self.position_table = Tensor.from_numpy(rng.standard_normal((context, width)).astype(np.float32),
                                                 requires_grad=True)
@@ -222,6 +223,35 @@ class GPT:
     def parameters(self):
         return ([self.token_table, self.position_table] + [p for b in self.blocks for p in b.parameters()]
                 + self.ln_f.parameters() + self.head.parameters())
+
+
+# ---------------------------------------------------------------- 存取权重
+
+def save_gpt(model, chars, path):
+    """把模型的形状、字符表 chars(第 i 个字符的编号是 i)和全部参数存进一个 .npz 文件。参数先从 GPU 拷回主机
+    (同步点),文件在主机上用 numpy 写。PyTorch:torch.save(model.state_dict(), path);state_dict 里只有参数,
+    模型的形状和字符表要另外存。优化器的状态(AdamW 的 m、v)不存,所以读回来能生成、能接着训练,但优化器从头起步。"""
+    if len(chars) != model.vocab:
+        raise ValueError(f"字符表有 {len(chars)} 个字符,模型的 vocab 是 {model.vocab}")
+    arrays = {f"p{i}": p.numpy() for i, p in enumerate(model.parameters())}
+    with open(path, "wb") as f:   # 传文件对象:传路径的话 numpy 会自己在后面补 .npz
+        np.savez(f, config=np.array(model.config, np.int64), chars=np.array([ord(c) for c in chars], np.uint32), **arrays)
+
+
+def load_gpt(path):
+    """save_gpt 的逆:照文件里的形状建一个 GPT,把每个参数换成文件里的值,返回 (model, chars)。
+    PyTorch:model.load_state_dict(torch.load(path))。文件和模型对不上(缺参数、形状或类型不同)就报错。"""
+    with np.load(path, allow_pickle=False) as f:
+        model = GPT(*(int(n) for n in f["config"]))
+        chars, params = [chr(c) for c in f["chars"]], model.parameters()
+        if len(chars) != model.vocab or sorted(f.files) != sorted(["config", "chars"] + [f"p{i}" for i in range(len(params))]):
+            raise ValueError(f"{path} 不是这个形状的 GPT 存下的:{len(chars)} 个字符,数组 {sorted(f.files)}")
+        for i, p in enumerate(params):
+            array = f[f"p{i}"]
+            if array.shape != p.shape or array.dtype != np.float32:
+                raise ValueError(f"{path} 的第 {i} 个参数是 {array.dtype} {array.shape},模型要 float32 {p.shape}")
+            p.buf = blas.upload(array)   # 参数是叶子,没有别处握着旧 buffer,换掉它旧的就回收
+    return model, chars
 
 
 # ---------------------------------------------------------------- 优化器

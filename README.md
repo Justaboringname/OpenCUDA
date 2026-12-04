@@ -293,6 +293,14 @@ python3 -I examples/tiny_gpt.py --text data/philosophy.txt
 
 How to get `data/philosophy.txt` is under [Text for the GPT](#text-for-the-gpt). The code is in `examples/tiny_gpt.py` (the training script), `opencuda/layer4_transformer.py` (the model), `opencuda/layer3_transformer.py` (the library calls under it) and three kernel files, `attention.metal`, `layernorm.metal` and `adamw.metal`, whose headers explain each kernel.
 
+After training, the weights are saved to `examples/out/tiny_gpt.npz` (about 2.5 MB with the default settings; `--save` picks another path, and every training run overwrites it). From then on there is no need to train again. Load them and continue from an opening of your own; generating 500 characters takes about a second:
+
+```sh
+python3 -I examples/tiny_gpt.py --load examples/out/tiny_gpt.npz --prompt "What is justice?"
+```
+
+The loaded weights are bit-identical to the ones training ended with: with the same seed, the text it writes matches what the training run generated, character for character. The model continues text; it doesn't answer questions. It knows only the characters that occur in the training text (81 for this one), and a `--prompt` with any other character is an error. The file holds the model's shape, its character table and every parameter, and not the optimizer's state.
+
 Words used in this section:
 
 - **Character-level.** The model's vocabulary is the set of characters that occur in the text, 81 for this corpus. It sees each character as a number from 0 to 80 and outputs 81 scores (*logits*) for the next one.
@@ -328,7 +336,7 @@ return self.head(self.ln_f(x))
 
 Each block is pre-LN, as in GPT-2: `x = x + attention(LN1(x))`, then `x = x + MLP(LN2(x))`, where the MLP is Linear(C, 4C) → ReLU → Linear(4C, C).
 
-- **Options.** `--text`, `--steps` (default 3000), `--lr` (peak, default 3e-3), `--batch`, `--context`, `--width`, `--heads`, `--layers`, `--eval-every` (default 500), `--chars` (how many characters to generate at the end, default 500), `--temperature` (default 0.8).
+- **Options.** `--text`, `--steps` (default 3000), `--lr` (peak, default 3e-3), `--batch`, `--context`, `--width`, `--heads`, `--layers`, `--eval-every` (default 500), `--chars` (how many characters to generate at the end, default 500), `--temperature` (default 0.8), `--seed` (the sampling seed for generation, default 3), `--prompt` (the text to continue from; a single newline if omitted), `--save` (where the weights go after training, default `examples/out/tiny_gpt.npz`; an empty string turns saving off), `--load` (skip training and generate from saved weights).
 - **Validation split.** The first 90% of the text is for training, the last 10% for validation, cut as one piece, not shuffled.
 
 #### Attention as ordinary kernels
@@ -352,7 +360,7 @@ Activations are kept as 2-D arrays `[B·T × C]`: B sequences of T positions, C 
 
 #### What the GPT parts add
 
-Seven kernels in three files, one file in layer 3 and one in layer 4; these five files come to 696 lines. Everything else is shared with the MNIST network: `Linear`'s matrix multiply and bias, the residual `add`, ReLU, cross-entropy, and `column_sum` for LayerNorm's backward pass. The CUDA and PyTorch counterparts below are copied from the kernel headers and the docstrings, which were checked against the official documentation.
+Seven kernels in three files, one file in layer 3 and one in layer 4; these five files come to 726 lines. Everything else is shared with the MNIST network: `Linear`'s matrix multiply and bias, the residual `add`, ReLU, cross-entropy, and `column_sum` for LayerNorm's backward pass. The CUDA and PyTorch counterparts below are copied from the kernel headers and the docstrings, which were checked against the official documentation.
 
 | Kernel (file) | What it does | Counterpart |
 |:--|:--|:--|
@@ -447,6 +455,7 @@ To be clear about what this is: a small character-level model. It has learned sp
 - The output and the backward pass of every new layer-4 operation against MLX, whose vector-Jacobian product gives the reference gradients.
 - The whole GPT: the loss and the gradient of every parameter against a separately written MLX reference computed in float64. The largest difference, relative to the largest reference value, is about 1e-6. The bias of the key layer is checked on its own, because its gradient is exactly 0 in theory: adding the same number to every key adds the same amount to a whole row of scores, which softmax ignores. This is the most important test, and it is skipped without MLX.
 - AdamW over several steps against numpy; overfitting one small batch; a check that no position sees later ones and that the sequences in a batch don't affect each other; a short training run that must not leak GPU memory.
+- Saving the weights and loading them back: the parameters, the logits and one more training step are bit-identical, and files that don't fit the model are rejected.
 
 Beyond the tests:
 
@@ -459,7 +468,7 @@ Beyond the tests:
 - **One thread per row.** `causal_softmax` and the LayerNorm kernels give a whole row to one thread, and `bmm` works like level 1 (`naive`) of the matrix-multiply benchmark. That is enough for T = 64 and C = 128; with rows thousands long, a row should get a whole block and be reduced inside it.
 - **Generation recomputes everything.** Each new character runs the model again over the latest characters, as many as the context holds; there is no cache of earlier keys and values.
 - **One machine, one text.** All the GPT numbers come from the M5 Max above and `data/philosophy.txt`.
-- **No checkpoints.** The script keeps only the final weights, so the larger run ends with weights that do worse on the validation slice than they did around step 4,000.
+- **Only the final weights are saved.** The file written after training holds the weights from the last step, not the best ones along the way, so the larger run's saved weights do worse on the validation slice than the model did around step 4,000.
 
 ### Reinforcement learning: 4,096 CartPole environments
 
@@ -835,7 +844,7 @@ python3 -m pytest tests -q
 MTL_DEBUG_LAYER=1 python3 -m pytest tests -q
 ```
 
-On the test machine both commands report 808 passed. The second turns on Metal's API validation layer, a cheap extra check of how the runtime uses Metal.
+On the test machine both commands report 811 passed. The second turns on Metal's API validation layer, a cheap extra check of how the runtime uses Metal.
 
 - **`test_kernels.py`** compares every kernel with numpy, including sizes that don't divide evenly by the block and blocks that aren't a power of two. Output buffers carry a sentinel tail, so a kernel that writes past the end is caught.
 - **`test_runtime.py`** covers error paths, asynchronous behaviour and memory. The memory tests watch both GPU memory and the number of live buffers.

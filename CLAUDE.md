@@ -2,7 +2,7 @@
 
 _Last updated: 2026-12-03_
 
-项目名是 **OpenCUDA**（2026-12-03 用户定的；连写，中间没有空格，用户当天专门纠正过「Open CUDA」的写法）。Python 包名 `opencuda`，本地目录仍是 `~/Projects/shuqie`（`shuqie`「竖切」是早先的工作名）。CUDA 是 NVIDIA 商标。
+项目名是 **OpenCUDA**（2026-12-03 用户定的；连写，中间没有空格，用户当天专门纠正过「Open CUDA」的写法）。Python 包名 `opencuda`，本地目录是 `~/Projects/OpenCUDA`（2026-12-03 晚从 `~/Projects/shuqie` 改名；`shuqie`「竖切」是早先的工作名）。CUDA 是 NVIDIA 商标。
 
 **定位（2026-12-03 用户定的，原话「这个就是开源版 CUDA，可以允许用户在自己的 Apple Silicon 上训练小模型」）。** 对外写成 Apple Silicon 上的开源版 CUDA，重点是能在自己的 Mac 上训练小模型。别再把它写成「只是教学项目」，也别把 Open 解释成「打开来看」：Open 就是开源。事实部分照旧要写清楚：它是从头独立实现的，不能运行现成的 CUDA 程序或二进制，和 NVIDIA 没有关系；README 里「不能做什么」和「商标」两条要一直留着，不许写出「能跑 CUDA 程序」的意思。
 
@@ -36,7 +36,7 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 - 上层只调下一层：4 → 3 → 2 → 1。计算路径里不许出现 MLX、MPS、Accelerate、PyTorch，也不许用 numpy 做运算。numpy 只用来在主机端装数据和当测试参照；MLX 只允许出现在 `tests/` 里当对拍参照，以及在 `bench/` 里当性能参照线。
 - 第 2 层直接调 Metal API，不用 `mx.fast.metal_kernel`，否则这层等于没做。
 - 每个 kernel 文件顶部用注释放等价的 CUDA 写法；第 2 层每个公开函数的 docstring 写明它对应哪个 CUDA 调用。对照写错了算 bug。
-- 代码是给人读的：四层加起来约 2,500 行的预算（不含测试），宁可少功能。这个预算只管核心四层（kernel、运行时、库、框架里最初的那批文件）：2026-12-03 时是 2,420 行，剩下的余量很小，加东西前先想能删什么。GPT 的 5 个文件单算，预算 800 行，现在 696 行；强化学习的 4 个文件单算，预算 600 行，现在 574 行（所以对整个 `opencuda/` 数行数会得到约 3,690）。Python 3.9 兼容。
+- 代码是给人读的：四层加起来约 2,500 行的预算（不含测试），宁可少功能。这个预算只管核心四层（kernel、运行时、库、框架里最初的那批文件）：2026-12-03 时是 2,420 行，剩下的余量很小，加东西前先想能删什么。GPT 的 5 个文件单算，预算 800 行，现在 726 行；强化学习的 4 个文件单算，预算 600 行，现在 574 行（所以对整个 `opencuda/` 数行数会得到约 3,720）。Python 3.9 兼容。
 - Apple GPU 没有 fp64，全程 float32；遇到 float64 输入要报清楚的错。
 - 每个 kernel 都要有和 numpy 的对拍测试，包含元素数不整除 block 大小的形状，以及 block 不是 2 的幂的情况。（`simdgroup`、`mpp`、`mpp_half` 三个矩阵乘 kernel 例外：它们必须正好 128 个线程，见「矩阵乘阶梯的已知约束」。）
 
@@ -112,6 +112,7 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 - 方言测试的登记：所有尺寸之积决定 buffer 长度，uint 标量不能取 0；新的 float 标量名要登记进 `FLOATS`；一维 kernel 的集合被 `test_one_d_kernels_also_run_with_block_96` 钉住；同一个 .metal 里的 `dim3 x(...);` 会被所有 kernel 共用，新文件的 grid 写在 `<<<>>>` 里。
 - 训练逐位可复现：同样的命令跑两次，loss 和生成的文字完全相同。
 - `examples/tiny_gpt.py` 给了 `--text` 就只读那个文件，不存在就报错；不给时先找 `data/tinyshakespeare.txt`，再退到 zsh 手册。脚本不保存中途最好的权重。
+- 存取权重（2026-12-03 晚，用户问「每次都要自己训练吗，不会保存权重吗」之后加的）：`save_gpt` / `load_gpt` 在 `layer4_transformer.py`。文件是一个 .npz：`config`（vocab、context、width、heads、layers）、`chars`（字符表的码点，uint32）、`p0…pN`（按 `parameters()` 的顺序），不含优化器状态。写的时候传文件对象，传路径 numpy 会自己补 `.npz`。脚本训练完默认存到 `examples/out/tiny_gpt.npz`（每次训练覆盖；`--save` 换路径）；`--load` 跳过训练直接生成，`--prompt` 给开头（有字符表之外的字符就报错，训练前就查），`--seed` 换抽样种子。不带新参数时，脚本的输出除了多一行「权重存到…」之外和以前逐位相同；读回权重后生成的文字和训练完直接生成的逐字节相同（实测过）。
 - 2026-12-03 的数字（M5 Max，`data/philosophy.txt`，验证 loss 单位 nat）：默认配置（3 层、宽 128、上下文 64，62 万参数）3000 步 101 秒，1.2218；大配置（4 层、宽 192、上下文 128，184 万参数）6000 步 847 秒，1.1311，约 4000 步后过拟合。三条计数基线：均匀 4.39、看前 1 个字符 2.35、看前 3 个字符 1.57。
 - 文档里的 CUDA / PyTorch 对照 2026-12-03 对着官方文档核过。有两条是从文档的定义推出来的、不是原话：`cudnnTransformTensor` 当换轴用，`cudnnSoftmaxBackward` 取 alpha = scale。
 
@@ -147,5 +148,6 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 5. 小 GPT：批量矩阵乘、因果 softmax、LayerNorm、AdamW——已完成（2026-12-03，721 个测试）
 6. 强化学习：GPU 上并行的 CartPole 环境加 REINFORCE——已完成（2026-12-03，808 个测试）
 7. 去掉「课」的框架（用户要求）：示例文件名去课号、`playground/` 并进 `examples/`，README 按开源项目重组——已完成（2026-12-03）
+8. GPT 存取权重：训练一次之后直接加载、给开头续写——已完成（2026-12-03，811 个测试）
 
-2026-12-03 用户同意以 MIT 许可证公开，仓库是 `github.com/Justaboringname/OpenCUDA`（分支 `main`；2026-12-03 晚从 `open-cuda` 改名，旧地址会跳转）。横幅里的名字在 `assets/build/gen.py` 顶部的常量里。推送前照例扫一遍个人信息；之后的 commit 和 push 仍然要用户说了才做。对外的数字（2026-12-03 晚）：kernel 文件 18 个，方言测试覆盖 16 个文件 31 个 kernel，测试 808 个。
+2026-12-03 用户同意以 MIT 许可证公开，仓库是 `github.com/Justaboringname/OpenCUDA`（分支 `main`；2026-12-03 晚从 `open-cuda` 改名，旧地址会跳转）。横幅里的名字在 `assets/build/gen.py` 顶部的常量里。推送前照例扫一遍个人信息；之后的 commit 和 push 仍然要用户说了才做。对外的数字（2026-12-03 晚）：kernel 文件 18 个，方言测试覆盖 16 个文件 31 个 kernel，测试 811 个（公开仓库里那一版是 808 个，存取权重的改动推上去之后才是 811）。
