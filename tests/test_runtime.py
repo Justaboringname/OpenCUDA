@@ -1,5 +1,8 @@
-"""第 2 层运行时:错误路径、异步语义、内存。"""
+"""第 2 层运行时:错误路径、异步语义、攒着再交、内存。"""
 import gc
+import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -7,6 +10,29 @@ import pytest
 from opencuda import layer2_runtime as rt
 
 SAXPY = rt.load_module("saxpy.metal").kernel("saxpy")
+FILL = rt.load_module("elementwise.metal").kernel("fill")
+STATUS_NOT_ENQUEUED = 0   # MTLCommandBufferStatusNotEnqueued:还没 commit
+
+
+@pytest.fixture
+def batch16():
+    """攒批的测试固定用 16 次一个 command buffer,不受 OPENCUDA_LAUNCH_BATCH 影响(整套测试会在 n = 1 下再跑一遍)。"""
+    previous = rt.set_launch_batch(16)
+    yield
+    rt.set_launch_batch(previous)
+
+
+@pytest.fixture
+def one_launch_per_command_buffer():
+    """要量单次 launch、或者要数在途 command buffer 的测试:每次 launch 一个 command buffer,录完立刻 commit。"""
+    previous = rt.set_launch_batch(1)
+    yield
+    rt.set_launch_batch(previous)
+
+
+def _pending(launch):
+    """这次 launch 还攒在开着的 command buffer 里,没有 commit。"""
+    return launch._command_buffer is rt._open and launch._command_buffer.status() == STATUS_NOT_ENQUEUED
 
 
 def test_device_name():
@@ -126,20 +152,39 @@ class _InjectedError(Exception):
     pass
 
 
-def test_error_while_encoding_does_not_kill_process(monkeypatch):
-    """录命令中途抛异常时,encoder 也必须 endEncoding,否则 Metal 释放它时 abort 整个进程。
-    这里让绑标量那一步抛异常:发生在 dispatch 之前,command buffer 不会 commit,GPU 收不到任何东西。"""
-    dx, dy = _saxpy_args(256)
+class _EncoderThatFailsToDispatch:
+    """包住真的 encoder,别的调用照常转过去,只有 dispatch 那一步抛异常(模拟录命令中途出错)。"""
 
-    def boom(array):
+    def __init__(self, real):
+        self._real = real
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def dispatchThreadgroups_threadsPerThreadgroup_(self, grid, block):
         raise _InjectedError()
-    monkeypatch.setattr(rt._metal, "address_of", boom)
-    with pytest.raises(_InjectedError):
-        SAXPY.launch(1, 256, np.uint32(256), np.float32(1.0), dx, dy)
-    monkeypatch.undo()
+
+
+def test_error_while_encoding_does_not_kill_process(batch16):
+    """录命令中途(参数都查过了,pipeline、buffer 已经绑上,dispatch 那一步)抛异常:异常照常传出来,这次没有 dispatch
+    录进去,也不记账;encoder 还开着,后面的 launch 接着往里录,最后照常 endEncoding、commit。没 endEncoding 的
+    encoder 一被释放,Metal 直接 abort 整个进程,所以测试结束前一定把真的 encoder 换回去。"""
+    dx, dy = _saxpy_args(256)
+    out = rt.malloc(4 * 256)
+    first = FILL.launch(1, 256, np.uint32(256), np.float32(5.0), out)   # 先开一个 command buffer
+    assert _pending(first)
+    real = rt._encoder
+    rt._encoder = _EncoderThatFailsToDispatch(real)
+    try:
+        with pytest.raises(_InjectedError):
+            SAXPY.launch(1, 256, np.uint32(256), np.float32(1.0), dx, dy)
+    finally:
+        rt._encoder = real
+    assert rt._names == ["fill"] and _pending(first)
     gc.collect()
     SAXPY.launch(1, 256, np.uint32(256), np.float32(1.0), dx, dy)   # 运行时还能用
-    np.testing.assert_array_equal(rt.to_host(dy, np.float32, 256), 1.0)
+    np.testing.assert_array_equal(rt.to_host(dy, np.float32, 256), 1.0)   # 抛异常的那次没有执行
+    np.testing.assert_array_equal(rt.to_host(out, np.float32, 256), 5.0)
 
 
 def test_malloc_needs_int():
@@ -230,14 +275,16 @@ def test_write_waits_for_earlier_read():
 
     先 launch 一个读 B 的大矩阵乘(要跑一阵),紧接着 launch 一个把 B 整体加 1000 的 saxpy。
     saxpy 要是没等矩阵乘读完,C 里就会混进新的 B。数值都是小整数,float32 精确表示,所以逐位比较。
+    saxpy 的输入 ones 要在矩阵乘之前上传:to_device 会 synchronize(),放在两次 launch 中间的话矩阵乘已经跑完,测的就不是这件事了。
     """
     n = 1024
     A = (np.arange(n * n) % 5 - 2).astype(np.float32).reshape(n, n)
     B = (np.arange(n * n) % 3 - 1).astype(np.float32).reshape(n, n)
     dA, dB, C = rt.to_device(A), rt.to_device(B), rt.malloc(4 * n * n)
+    ones = rt.to_device(np.ones(n * n, np.float32))
     matmul = rt.load_module("matmul_naive.metal").kernel("matmul_naive")
     matmul.launch((n // 16, n // 16), (16, 16), np.uint32(n), np.uint32(n), np.uint32(n), dA, dB, C)
-    SAXPY.launch(n * n // 256, 256, np.uint32(n * n), np.float32(1000.0), rt.to_device(np.ones(n * n, np.float32)), dB)
+    SAXPY.launch(n * n // 256, 256, np.uint32(n * n), np.float32(1000.0), ones, dB)
     with np.errstate(all="ignore"):   # 本机 numpy 的 Accelerate matmul 会报假的浮点警告,见 test_kernels
         want = A.astype(np.float64) @ B.astype(np.float64)
     np.testing.assert_array_equal(rt.to_host(C, np.float32, (n, n)), want)
@@ -257,7 +304,7 @@ def test_command_buffer_keeps_its_buffers_alive():
     np.testing.assert_array_equal(rt.to_host(dy, np.float32, n), 1.0)
 
 
-def test_launch_blocks_at_64_in_flight():
+def test_launch_blocks_at_64_in_flight(one_launch_per_command_buffer):
     """一个 queue 最多 64 个未完成的 command buffer(MTLDevice.newCommandQueue 文档),到了上限
     commandBuffer() 阻塞,等 GPU 做完一个再返回。顶到之后只是阻塞,不会死锁:hazard tracking
     只让后面的等前面的,最早提交的那个总能跑完。
@@ -267,6 +314,7 @@ def test_launch_blocks_at_64_in_flight():
     矩阵乘和 saxpy 交替:matmul 写 C,saxpy 把 C 加进 total,下一个 matmul 要等 saxpy 读完 C 才能写。
     全是 1,所以 C 的每个元素正好是 K,total 正好是 100·K,float32 精确表示,逐位比较。
     在途数能不能顶到 64 取决于时序,不断言;只断言没卡死、结果对、没超过 64。
+    每次 launch 一个 command buffer(攒着交时 200 次 launch 只有十几个 command buffer,顶不到上限)。
     """
     K, steps = 4096, 100
     A, B = rt.to_device(np.ones(16 * K, np.float32)), rt.to_device(np.ones(K * 16, np.float32))
@@ -282,7 +330,8 @@ def test_launch_blocks_at_64_in_flight():
     assert 1 <= peak <= 64
 
 
-def test_in_flight_list_stays_bounded():
+def test_in_flight_list_stays_bounded(one_launch_per_command_buffer):
+    """每次 launch 一个 command buffer,300 个:已结束的要从在途表里摘掉。"""
     dx, dy = _saxpy_args(256)
     for _ in range(300):
         SAXPY.launch(1, 256, np.uint32(256), np.float32(0.0), dx, dy)
@@ -302,6 +351,9 @@ class _FailedCommandBuffer:
         return 5   # MTLCommandBufferStatusError
 
     def error(self):
+        return None
+
+    def label(self):
         return None
 
 
@@ -329,13 +381,322 @@ def test_elapsed_ms_reports_error_once():
         rt.Launch(failed).elapsed_ms()   # 再问一次还是报错,不会返回一个假的耗时
 
 
-def test_elapsed_ms():
+def test_elapsed_ms(one_launch_per_command_buffer):
+    """每次 launch 一个 command buffer 时,量到的就是这一次 launch。"""
     n = 1 << 20
     dx, dy = rt.to_device(np.ones(n, np.float32)), rt.to_device(np.zeros(n, np.float32))
     launch = SAXPY.launch(n // 256, 256, np.uint32(n), np.float32(1.0), dx, dy)
     ms = launch.elapsed_ms()
     start, end = launch.gpu_times()   # bench 用绝对时刻算几次 launch 的并集
     assert 0.0 < ms < 1000.0 and ms == pytest.approx((end - start) * 1e3)
+
+
+# ------------------------------------------------------------------ 攒着再交(一个 command buffer 装多次 launch)
+
+def test_batch_defaults(monkeypatch):
+    """默认攒 16 次、一次 launch 绑定合计 16 MB 起录完立刻提交。环境变量 OPENCUDA_LAUNCH_BATCH 改的是前者
+    (整套测试会在 OPENCUDA_LAUNCH_BATCH=1 下再跑一遍),只收正整数。"""
+    assert rt.FLUSH_BYTES == 16 << 20
+    assert rt.LAUNCH_BATCH == int(os.environ.get("OPENCUDA_LAUNCH_BATCH", "16"))
+    monkeypatch.delenv("OPENCUDA_LAUNCH_BATCH", raising=False)
+    assert rt._launch_batch_from_env() == 16
+    monkeypatch.setenv("OPENCUDA_LAUNCH_BATCH", "5")
+    assert rt._launch_batch_from_env() == 5
+    for bad in ("0", "-3", "abc", "1.5", ""):
+        monkeypatch.setenv("OPENCUDA_LAUNCH_BATCH", bad)
+        with pytest.raises(ValueError, match="OPENCUDA_LAUNCH_BATCH"):
+            rt._launch_batch_from_env()
+
+
+def _read_view(buf, n):
+    return buf.view(np.float32, n).copy()
+
+
+def _read_memcpy_dtoh(buf, n):
+    out = np.empty(n, np.float32)
+    rt.memcpy_dtoh(out, buf)
+    return out
+
+
+def _read_to_host(buf, n):
+    return rt.to_host(buf, np.float32, n)
+
+
+@pytest.mark.parametrize("read", [_read_view, _read_memcpy_dtoh, _read_to_host], ids=["view", "memcpy_dtoh", "to_host"])
+def test_pending_launch_is_seen_by_reads(batch16, read):
+    """还攒在没提交的 command buffer 里的 launch,结果要能被 view()、memcpy_dtoh、to_host 读到:
+    它们都先 synchronize(),而 synchronize() 先把攒着的交出去,再等。"""
+    n = 1000
+    buf = rt.to_device(np.zeros(n, np.float32))
+    launch = FILL.launch((n + 255) // 256, 256, np.uint32(n), np.float32(3.0), buf)
+    assert _pending(launch)
+    np.testing.assert_array_equal(read(buf, n), 3.0)
+    assert rt._open is None and launch._command_buffer.status() == rt._metal.STATUS_COMPLETED
+
+
+def test_htod_is_ordered_after_pending_launch(batch16):
+    """memcpy_htod 要写的 buffer 正被一个还没提交的 launch 读着:写要排在它后面,kernel 读到的是旧数据。"""
+    n = 1 << 16
+    dx, dy = rt.to_device(np.ones(n, np.float32)), rt.to_device(np.zeros(n, np.float32))
+    launch = SAXPY.launch(n // 256, 256, np.uint32(n), np.float32(1.0), dx, dy)
+    assert _pending(launch)
+    rt.memcpy_htod(dx, np.full(n, 100.0, np.float32))
+    np.testing.assert_array_equal(rt.to_host(dy, np.float32, n), 1.0)
+    np.testing.assert_array_equal(rt.to_host(dx, np.float32, n), 100.0)
+
+
+def test_command_buffer_is_committed_at_the_16th_launch(batch16):
+    """第 1 到 15 次 launch 攒在同一个开着的 command buffer 里;第 16 次录完就提交;第 17 次开一个新的。
+    提交时 label 按顺序写上这一批的 kernel。"""
+    n = 256
+    dx, dy = _saxpy_args(n)
+    args = (1, n, np.uint32(n), np.float32(1.0), dx, dy)
+    launches = [SAXPY.launch(*args) for _ in range(15)]
+    first = launches[0]._command_buffer
+    assert all(_pending(launch) and launch._command_buffer is first for launch in launches)
+    sixteenth = SAXPY.launch(*args)
+    assert sixteenth._command_buffer is first and rt._open is None and first.status() != STATUS_NOT_ENQUEUED
+    assert first.label() == ", ".join(["saxpy"] * 16)
+    seventeenth = SAXPY.launch(*args)
+    assert seventeenth._command_buffer is not first and _pending(seventeenth) and rt._names == ["saxpy"]
+    np.testing.assert_array_equal(rt.to_host(dy, np.float32, n), 17.0)
+
+
+def test_flush_and_label(batch16):
+    """flush() 把开着的 command buffer 交出去;label 按录入顺序列出 kernel;没有开着的时候 flush() 什么都不做。"""
+    out = rt.malloc(4 * 256)
+    dx, dy = _saxpy_args(256)
+    launch = FILL.launch(1, 256, np.uint32(256), np.float32(2.0), out)
+    SAXPY.launch(1, 256, np.uint32(256), np.float32(1.0), dx, dy)
+    FILL.launch(1, 256, np.uint32(256), np.float32(4.0), out)
+    assert _pending(launch)
+    rt.flush()
+    assert rt._open is None and rt._encoder is None and rt._names == []
+    assert launch._command_buffer.status() != STATUS_NOT_ENQUEUED
+    assert launch._command_buffer.label() == "fill, saxpy, fill"
+    rt.flush()
+    np.testing.assert_array_equal(rt.to_host(out, np.float32, 256), 4.0)
+    np.testing.assert_array_equal(rt.to_host(dy, np.float32, 256), 1.0)
+
+
+def test_large_launch_is_committed_at_once(batch16, monkeypatch):
+    """这次 launch 绑的 DeviceBuffer 合计不少于 FLUSH_BYTES:录完立刻提交,连同之前攒着的(默认 ISOLATE_LARGE 是 False)。
+    标量不算在内。saxpy 绑 x、y 两块,各 4096 字节,合计 8192(加上两个标量是 8200)。"""
+    assert rt.ISOLATE_LARGE is False
+    n = 1024
+    dx, dy = _saxpy_args(n)
+    args = (n // 256, 256, np.uint32(n), np.float32(1.0), dx, dy)
+    monkeypatch.setattr(rt, "FLUSH_BYTES", 8193)
+    small = SAXPY.launch(*args)
+    assert _pending(small)
+    monkeypatch.setattr(rt, "FLUSH_BYTES", 8192)
+    big = SAXPY.launch(*args)
+    assert big._command_buffer is small._command_buffer and rt._open is None
+    assert big._command_buffer.status() != STATUS_NOT_ENQUEUED
+    assert str(big._command_buffer.label()) == f"{SAXPY.name}, {SAXPY.name}"
+    np.testing.assert_array_equal(rt.to_host(dy, np.float32, n), 2.0)
+
+
+def test_isolate_large_gives_a_large_launch_its_own_command_buffer(batch16, monkeypatch):
+    """set_isolate_large(True):大 launch 之前先把攒着的提交,它自己单独录进一个 command buffer、录完立刻提交。
+    set_isolate_large 自己先 flush(),返回之前的值。"""
+    n = 1024
+    dx, dy = _saxpy_args(n)
+    args = (n // 256, 256, np.uint32(n), np.float32(1.0), dx, dy)
+    monkeypatch.setattr(rt, "FLUSH_BYTES", 8193)
+    pending = SAXPY.launch(*args)
+    assert _pending(pending)
+    assert rt.set_isolate_large(True) is False and rt._open is None and rt.ISOLATE_LARGE is True
+    try:
+        small = [SAXPY.launch(*args), SAXPY.launch(*args)]
+        assert _pending(small[1]) and small[1]._command_buffer is small[0]._command_buffer
+        monkeypatch.setattr(rt, "FLUSH_BYTES", 8192)
+        big = SAXPY.launch(*args)
+        assert rt._open is None                                       # 录完立刻提交
+        assert big._command_buffer is not small[0]._command_buffer    # 不和攒着的同在一个 command buffer
+        assert small[0]._command_buffer.status() != STATUS_NOT_ENQUEUED
+        assert big._command_buffer.status() != STATUS_NOT_ENQUEUED
+        assert str(small[0]._command_buffer.label()) == f"{SAXPY.name}, {SAXPY.name}"
+        assert str(big._command_buffer.label()) == SAXPY.name
+        again = SAXPY.launch(*args)                                   # 前面没有攒着的:照样单独一个、立刻提交
+        assert rt._open is None and again._command_buffer is not big._command_buffer
+        assert str(again._command_buffer.label()) == SAXPY.name
+    finally:
+        assert rt.set_isolate_large(False) is True
+    np.testing.assert_array_equal(rt.to_host(dy, np.float32, n), 5.0)
+
+
+def test_gpu_times_of_a_pending_launch(batch16):
+    """Launch.gpu_times() / elapsed_ms() 碰到还没提交的 launch:先 flush() 再等(不然会一直等一个永远不提交的
+    command buffer)。量到的是它所在的整个 command buffer,同一批的 launch 读到同样的时间。"""
+    n = 1 << 16
+    dx, dy = _saxpy_args(n)
+    first = SAXPY.launch(n // 256, 256, np.uint32(n), np.float32(1.0), dx, dy)
+    second = SAXPY.launch(n // 256, 256, np.uint32(n), np.float32(1.0), dx, dy)
+    assert _pending(first) and second._command_buffer is first._command_buffer
+    start, end = second.gpu_times()
+    assert 0.0 < start <= end and rt._open is None
+    assert first.elapsed_ms() == pytest.approx((end - start) * 1e3)
+    np.testing.assert_array_equal(rt.to_host(dy, np.float32, n), 2.0)
+
+
+def test_launch_batch_1_commits_every_launch(batch16):
+    """set_launch_batch(1):先把攒着的交出去,返回原来的值;之后每次 launch 一个 command buffer,录完立刻 commit。"""
+    dx, dy = _saxpy_args(256)
+    args = (1, 256, np.uint32(256), np.float32(1.0), dx, dy)
+    pending = SAXPY.launch(*args)
+    assert _pending(pending)
+    assert rt.set_launch_batch(1) == 16
+    assert rt._open is None and pending._command_buffer.status() != STATUS_NOT_ENQUEUED
+    launches = [SAXPY.launch(*args) for _ in range(5)]
+    buffers = [launch._command_buffer for launch in launches] + [pending._command_buffer]
+    assert len({id(cb) for cb in buffers}) == 6
+    for launch in launches:
+        assert launch._command_buffer.status() != STATUS_NOT_ENQUEUED and launch._command_buffer.label() == "saxpy"
+    assert rt._open is None and rt._names == []
+    np.testing.assert_array_equal(rt.to_host(dy, np.float32, 256), 6.0)
+    assert rt.set_launch_batch(16) == 1
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.5, "16", None])
+def test_launch_batch_must_be_a_positive_int(bad):
+    with pytest.raises((ValueError, TypeError)):
+        rt.set_launch_batch(bad)
+
+
+def test_failed_launch_records_nothing(batch16):
+    """参数不对的 launch 照常报错(报什么见上面「launch 参数检查」),这一次一条命令都不录,前后的 launch 都不受影响。
+    有几种失败发生在 a 这个标量写进 saxpy 的暂存区之后(参数按顺序查,出错的在它后面),所以这里同时钉住:
+    setBytes 当场把字节抄走了,攒着的第一次 launch 仍按 a = 1 算;失败的那几次没有被执行(执行了 y 就会多出 99·x)。"""
+    n = 256
+    dx, dy = _saxpy_args(n)
+    out, freed = rt.malloc(4 * n), rt.malloc(4 * n)
+    rt.free(freed)
+    first = SAXPY.launch(1, n, np.uint32(n), np.float32(1.0), dx, dy)
+    assert _pending(first)
+    a = np.float32(99.0)
+    bad = [((1, n, np.uint32(n), a, dx, np.float32(0.0)), TypeError, "只能传 DeviceBuffer"),   # kernel 会写的槽位传了标量
+           ((1, n, np.uint32(n), a, dx, np.ones(n, np.float32)), TypeError, "to_device"),
+           ((1, n, np.uint32(n), a, freed, dy), ValueError, "free"),
+           ((1, n, np.uint32(n), a, dx), TypeError, "4 个参数"),
+           ((1, n, np.uint32(n), a, dx, dy, dy), TypeError, "4 个参数"),
+           ((1, n, n, a, dx, dy), TypeError, "np.uint32"),
+           ((1, n, np.int32(n), a, dx, dy), TypeError, "类型必须对上"),
+           ((1, n, np.uint32(n), 99.0, dx, dy), TypeError, "fp64"),
+           ((1, 2048, np.uint32(n), a, dx, dy), ValueError, "maxTotalThreadsPerThreadgroup"),
+           ((0, n, np.uint32(n), a, dx, dy), ValueError, "整数")]
+    for args, error, needle in bad:
+        with pytest.raises(error, match=needle):
+            SAXPY.launch(*args)
+        assert rt._names == ["saxpy"] and _pending(first)
+    FILL.launch(1, n, np.uint32(n), np.float32(7.0), out)   # 换一个 kernel,再换回来
+    last = SAXPY.launch(1, n, np.uint32(n), np.float32(2.0), dx, dy)
+    assert last._command_buffer is first._command_buffer and rt._names == ["saxpy", "fill", "saxpy"]
+    np.testing.assert_array_equal(rt.to_host(dy, np.float32, n), 3.0)   # 1·x + 2·x
+    np.testing.assert_array_equal(rt.to_host(out, np.float32, n), 7.0)
+
+
+def test_pending_command_buffer_keeps_its_buffers_alive(batch16):
+    """test_command_buffer_keeps_its_buffers_alive 的攒批版:launch 还攒在没提交的 command buffer 里时就把输入放掉
+    (那个测试的两块 buffer 合计超过 FLUSH_BYTES,一 launch 就提交了)。encoder 绑定时就持有了 buffer。
+    放掉之后马上新分配几块同样大小的 buffer(新分配的是全 0):x 的内存要是被提前还掉、又分给了它们,y 就会算出 0。"""
+    n = 1 << 16
+    dx, dy = rt.to_device(np.ones(n, np.float32)), rt.to_device(np.zeros(n, np.float32))
+    launch = SAXPY.launch(n // 256, 256, np.uint32(n), np.float32(1.0), dx, dy)
+    assert _pending(launch) and launch._command_buffer.retainedReferences()
+    rt.free(dx)
+    del dx, launch
+    gc.collect()
+    rt.empty_cache()
+    fresh = [rt.malloc(4 * n) for _ in range(16)]
+    np.testing.assert_array_equal(rt.to_host(dy, np.float32, n), 1.0)
+    del fresh
+
+
+class _ReportsError:
+    """包住一个真的、已经提交的 command buffer,只把状态改报成「以 error 结束」;label 照原样转过去。"""
+
+    def __init__(self, command_buffer):
+        self._command_buffer = command_buffer
+
+    def waitUntilCompleted(self):
+        self._command_buffer.waitUntilCompleted()
+
+    def status(self):
+        return 5   # MTLCommandBufferStatusError
+
+    def error(self):
+        return None
+
+    def label(self):
+        return self._command_buffer.label()
+
+
+def test_kernel_error_names_the_kernels_of_its_command_buffer(batch16):
+    """GPU 上出错时,KernelError 的消息带出错的那个 command buffer 里有哪些 kernel(flush 时写进 label);
+    synchronize() 报过一次就清账。不真的让 GPU 出错(见 _FailedCommandBuffer):用一次真 flush 得到的 command buffer,
+    只把它的状态改报成出错。"""
+    out = rt.malloc(4 * 256)
+    dx, dy = _saxpy_args(256)
+    launch = FILL.launch(1, 256, np.uint32(256), np.float32(1.0), out)
+    SAXPY.launch(1, 256, np.uint32(256), np.float32(1.0), dx, dy)
+    rt.flush()
+    rt._in_flight.append(_ReportsError(launch._command_buffer))
+    with pytest.raises(rt.KernelError, match="fill, saxpy"):
+        rt.synchronize()
+    rt.synchronize()   # 报过一次就清掉了
+    assert rt._in_flight == [] and rt._errors == []
+
+
+class _FakeCommandBuffer:
+    """假的 command buffer:状态从 status 起;还在跑(3)的,waitUntilCompleted 之后变成已完成(4)。label 是给定的名字。"""
+
+    def __init__(self, name, status):
+        self.name, self._status, self._final = name, status, 4 if status == 3 else status
+
+    def waitUntilCompleted(self):
+        self._status = self._final
+
+    def status(self):
+        return self._status
+
+    def error(self):
+        return None
+
+    def label(self):
+        return self.name
+
+
+def test_reap_only_pops_from_the_head():
+    """_reap 从在途表的表头起摘已结束的,出错的记下,碰到第一个没结束的就停:它后面已结束的、出错的先留着。
+    synchronize() 等完之后整张表查一遍再清空,出错的一个不漏。状态:3 是还在跑,4 是已完成,5 是出错。"""
+    rt.synchronize()
+    head_done, head_failed = _FakeCommandBuffer("kernel_a", 4), _FakeCommandBuffer("kernel_b", 5)
+    running, done, failed = _FakeCommandBuffer("kernel_c", 3), _FakeCommandBuffer("kernel_d", 4), _FakeCommandBuffer("kernel_e", 5)
+    rt._in_flight.extend([head_done, head_failed, running, done, failed])
+    rt._reap()
+    assert rt._in_flight == [running, done, failed]
+    assert len(rt._errors) == 1 and "kernel_b" in rt._errors[0]
+    with pytest.raises(rt.KernelError) as info:
+        rt.synchronize()
+    assert "kernel_b" in str(info.value) and "kernel_e" in str(info.value)
+    assert rt._in_flight == [] and rt._errors == []
+
+
+def test_exit_without_synchronize_does_not_abort():
+    """launch 完不 synchronize 就退出:还开着的 encoder 由 atexit 收尾、提交,不然 Metal 释放它时 abort 整个进程。
+    起一个子进程(只起这一个);OPENCUDA_LAUNCH_BATCH=7 顺带验证环境变量:3 次 launch 都攒着,退出时 encoder 还开着。"""
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import numpy as np; "
+            "from opencuda import layer2_runtime as rt; "
+            "k = rt.load_module('saxpy.metal').kernel('saxpy'); "
+            "x, y = rt.to_device(np.ones(256, np.float32)), rt.to_device(np.zeros(256, np.float32)); "
+            "[k.launch(1, 256, np.uint32(256), np.float32(1.0), x, y) for _ in range(3)]; "
+            "print(rt.LAUNCH_BATCH, rt._encoder is not None, len(rt._names), flush=True)")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(rt.__file__)))
+    env = dict(os.environ, OPENCUDA_LAUNCH_BATCH="7")
+    done = subprocess.run([sys.executable, "-c", code, root], env=env, capture_output=True, text=True, timeout=120)
+    assert done.stdout.split() == ["7", "True", "3"], done.stderr
+    assert done.returncode == 0, f"子进程退出码 {done.returncode}:{done.stderr}"
 
 
 # ------------------------------------------------------------------ 内存
@@ -508,6 +869,68 @@ def test_view_of_reused_buffer_waits_for_queued_work():
     with np.errstate(all="ignore"):   # 本机 numpy 的 Accelerate matmul 会报假的浮点警告,见 test_kernels
         want = A.astype(np.float64) @ B.astype(np.float64)
     np.testing.assert_array_equal(rt.to_host(C, np.float32, (n, n)), want)
+
+
+def _matmul_reading(n=1024):
+    """发一个读 B 的矩阵乘(要跑一阵),不同步。返回 (C, 正确答案, B 的 buffer, 这次 launch)。数值都是小整数,float32 精确表示。"""
+    A = (np.arange(n * n) % 5 - 2).astype(np.float32).reshape(n, n)
+    B = (np.arange(n * n) % 3 - 1).astype(np.float32).reshape(n, n)
+    dA, dB, C = rt.to_device(A), rt.to_device(B), rt.malloc(4 * n * n)
+    launch = rt.load_module("matmul_naive.metal").kernel("matmul_naive").launch(
+        (n // 16, n // 16), (16, 16), np.uint32(n), np.uint32(n), np.uint32(n), dA, dB, C)
+    with np.errstate(all="ignore"):   # 本机 numpy 的 Accelerate matmul 会报假的浮点警告,见 test_kernels
+        want = A.astype(np.float64) @ B.astype(np.float64)
+    return C, want, dB, launch
+
+
+def test_reused_buffer_waits_for_pending_work(batch16):
+    """test_reused_buffer_waits_for_queued_work 的攒批版:读 B 的矩阵乘还攒在没提交的 command buffer 里,B 被放回缓存、
+    又被 malloc 发出去,fill 往里写 1000,这次 fill 也录进同一个 command buffer。串行 encoder 按录入顺序执行,
+    矩阵乘读到的仍是旧的 B。写也一样:矩阵乘写 D(还没提交),D 放回缓存再拿出来,fill 写 7,最后必须是 7。"""
+    gc.collect()
+    rt.empty_cache()
+    n = 1024
+    C, want, dB, launch = _matmul_reading(n)
+    assert _pending(launch)   # A、B、C 合计 12 MB,不到 FLUSH_BYTES
+    old_B = dB._mtl
+    del dB
+    reused = rt.malloc(4 * n * n)
+    assert reused._mtl is old_B
+    fill = FILL.launch(n * n // 256, 256, np.uint32(n * n), np.float32(1000.0), reused)
+    assert fill._command_buffer is launch._command_buffer
+    D = rt.malloc(4 * n * n)
+    write = rt.load_module("matmul_naive.metal").kernel("matmul_naive").launch(
+        (n // 16, n // 16), (16, 16), np.uint32(n), np.uint32(n), np.uint32(n), C, C, D)   # 读 C(矩阵乘写完之后)写 D
+    old_D = D._mtl
+    del D
+    again = rt.malloc(4 * n * n)
+    assert again._mtl is old_D
+    last = FILL.launch(n * n // 256, 256, np.uint32(n * n), np.float32(7.0), again)
+    assert _pending(write) and last._command_buffer is launch._command_buffer
+    np.testing.assert_array_equal(rt.to_host(C, np.float32, (n, n)), want)
+    np.testing.assert_array_equal(rt.to_host(reused, np.float32, n * n), 1000.0)
+    np.testing.assert_array_equal(rt.to_host(again, np.float32, n * n), 7.0)
+
+
+@pytest.mark.parametrize("how", ["view", "memcpy_htod"])
+def test_host_write_to_reused_buffer_waits_for_pending_work(batch16, how):
+    """主机一侧:缓存发回来的 buffer 还被一个没提交的矩阵乘读着,这时用 view() 或 memcpy_htod 往里写,
+    都要先把攒着的交出去、等它跑完,矩阵乘读到的仍是旧的 B。"""
+    gc.collect()
+    rt.empty_cache()
+    n = 1024
+    C, want, dB, launch = _matmul_reading(n)
+    assert _pending(launch)
+    old_B = dB._mtl
+    del dB
+    reused = rt.malloc(4 * n * n)
+    assert reused._mtl is old_B
+    if how == "view":
+        reused.view(np.float32, n * n)[:] = 1000.0
+    else:
+        rt.memcpy_htod(reused, np.full(n * n, 1000.0, np.float32))
+    np.testing.assert_array_equal(rt.to_host(C, np.float32, (n, n)), want)
+    np.testing.assert_array_equal(rt.to_host(reused, np.float32, n * n), 1000.0)
 
 
 def _workloads():

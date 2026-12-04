@@ -35,6 +35,7 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)   # 让脚本找到 opencuda 包
 from opencuda.layer4_autograd import Tensor, cross_entropy, no_grad   # import torch, torch.nn.functional as F
+from opencuda.layer2_runtime import set_isolate_large   # 运行时怎么提交大 kernel 的开关,PyTorch 没有对应物
 from opencuda.layer4_half import CHOICES, set_matmul   # 矩阵乘的后端;"half" 是混合精度,PyTorch 的对照见那个文件
 from opencuda.layer4_transformer import GPT, AdamW, load_gpt, save_gpt   # 模型、torch.optim.AdamW、存取权重
 
@@ -92,7 +93,8 @@ def mean_loss(model, seq, starts, T, batch):
     with no_grad():
         for i in range(0, len(starts), batch):
             x, y = windows(seq, starts[i:i + batch], T)
-            total += cross_entropy(model(x), Tensor.from_numpy(y)).item() * len(y)
+            labels = Tensor.from_numpy(y)   # 先传标签,理由见训练循环
+            total += cross_entropy(model(x), labels).item() * len(y)
     return total / (len(starts) * T)
 
 
@@ -180,7 +182,8 @@ def train_gpt():
           f"batch {B},AdamW(lr 峰值 {args.lr},前 100 步线性升温,之后余弦降到十分之一,weight_decay 0.01),{args.steps} 步"
           f";矩阵乘用 {args.matmul}")
 
-    # 4. 训练。每一步:随机取 B 个窗口拷上 GPU → 前向 → 反向 → AdamW → item() 取回 loss。
+    # 4. 训练。每一步:随机取 B 个窗口、标签拷上 GPU → 前向 → 反向 → AdamW → item() 取回 loss。
+    #    标签在前向之前上传:from_numpy 是同步点(和 cudaMemcpy 一样先等之前的 kernel),放在前向和反向之间会白等前向跑完。
     #    评估用固定的几批窗口,每次一样,前后好比。
     rng = np.random.default_rng(1)
     eval_train = np.random.default_rng(2).integers(0, len(train) - T, 8 * B)
@@ -190,7 +193,8 @@ def train_gpt():
         tick = time.perf_counter()
         opt.lr = lr_at(step)
         x, y = windows(train, rng.integers(0, len(train) - T, B), T)
-        loss = cross_entropy(model(x), Tensor.from_numpy(y))   # PyTorch:F.cross_entropy(model(x).view(-1, V), y.view(-1))
+        labels = Tensor.from_numpy(y)                          # PyTorch:y = y.to("cuda")
+        loss = cross_entropy(model(x), labels)                 # PyTorch:F.cross_entropy(model(x).view(-1, V), y.view(-1))
         loss.backward()                                        # PyTorch:opt.zero_grad(); loss.backward()
         opt.step()
         losses.append(loss.item())                             # 同步点:等这一步的 kernel 全跑完
@@ -209,6 +213,7 @@ def train_gpt():
 
 args = parser.parse_args()
 set_matmul(args.matmul)
+set_isolate_large(True)   # 大 kernel 单独占一个 command buffer:这个模型的中、大配置训练快 4% 左右(依据见 layer2_runtime 的模块说明)
 start = time.perf_counter()
 if args.load:   # 不训练:读回上次存下的形状、字符表和权重
     model, chars = load_gpt(args.load)

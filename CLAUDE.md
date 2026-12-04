@@ -44,9 +44,15 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 
 ## 第 2 层的已知约束（改设计前先看）
 
-- 每次 launch 用一个 command buffer，一个 queue 最多 64 个未完成，launch 很密时 `commandBuffer()` 会阻塞。
+- launch 攒进一个开着的 command buffer（2026-12-04 起）：默认 16 次一交，绑的 buffer 合计 ≥ 16 MB 的 launch 录完立刻交；`set_launch_batch(1)` 或环境变量 `OPENCUDA_LAUNCH_BATCH=1` 回到每次一个。一个 queue 最多 64 个未完成，`commandBuffer()` 会阻塞。攒批带来的约束：
+  - 攒着的 launch 在 `flush()` 之前 GPU 看不到。主机读写一律经 `synchronize()`（它先 flush）；新增任何直接碰主机内存的路径，必须先 synchronize。
+  - 进程退出靠 `atexit` 收尾：没 endEncoding 的 encoder 被释放，Metal 直接 abort 进程（去掉 atexit 实测 exit -6）。
+  - encoder 必须是默认的串行类型（改成并发类型，3 个顺序测试失败）；不能用 unretained references 的 command buffer（实测 20 次算错 20 次）。
+  - GPU 出错只能报出那一批 kernel 的名字（flush 时写进 label），分不出是哪一个。真让 GPU 出错的端到端路径没测过（有挂机风险），测试里是把状态改报成出错。
+  - `set_isolate_large(True)` 让大 launch 单独占一个 command buffer（不和前面攒着的小 kernel 同在一个）。两种做法各有输赢：小 GPT 的 M、L 配置开了快约 4%（L 9.06 → 9.43 步/秒），CartPole 的反向开了慢 30% 到 45%（最后一个大矩阵乘被 Metal 排到另一个大矩阵乘之后；两者不共用 buffer，主机也早已提交，**机制没查明**）。所以库默认关，`examples/tiny_gpt.py` 自己打开。
+  - `LAUNCH_BATCH`、`FLUSH_BYTES`、`ISOLATE_LARGE` 都是按三个 GPT 配置和 CartPole 调的，kernel 的组成变了（做了融合之类）要重量。
 - 「后一个 kernel 读到前一个写完的结果」靠 hazard tracking：buffer 必须直接从 device 建（默认 tracked），`setBuffer` 的 offset 恒为 0。所以一个 Tensor 独占一块 buffer，不切子块；改用 heap 或 untracked 资源会让顺序保证消失。
-- `Launch.elapsed_ms()` 测的是单个 command buffer，含额外开销，独立的 launch 还可能重叠。画性能阶梯要多次迭代取平均。
+- `Launch.elapsed_ms()` 测的是这次 launch 所在的整个 command buffer（攒批时是整批），含额外开销，独立的 command buffer 还可能重叠。要量单次 launch 或看重叠，先 `set_launch_batch(1)`（bench 和 saxpy、mandelbrot 示例就是这样）。画性能阶梯要多次迭代取平均。
 - 编译选项是 safe 加精确版数学函数（向 nvcc 默认看齐）。MLX 0.29.3 也关了 fast math（预编译 kernel 用 `-fno-fast-math`，运行时编译用 `setFastMathEnabled(false)`），只有 softmax 等少数 kernel 显式调用 `fast::exp`；MPS 是闭源预编译库，用什么浮点选项查不到。
 - `compile()` 和 `load_module()` 有 `language_version` 参数，不传时本机按 MSL 2.3 编。
 - dtype 白名单是 float32 / int32 / uint32 / uint8 / float16。float16 只给 `mpp_half` 当临时数据用，第 4 层的 `from_numpy` 不收。
@@ -171,6 +177,47 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 - shader 校验下 `currentAllocatedSize` 会上下跳 4 MB 左右，泄漏测试的显存断言可能偶发失败，那是校验层自己在分配内存，看 DeviceBuffer 的个数。
 - 2026-12-03 的数字（M5 Max，默认配置：4096 个环境、网络 4 → 64 → 2、AdamW lr 0.01、γ 0.99、60 次更新、种子 0）：第 30 次更新平均每局 476.0 步，首次超过 475；第 60 次 499.9；评估贪心 500.00（4096/4096 局走满）、采样 499.99（4094/4096）。种子 1、2 在第 39、36 次更新过 475。用时：复核时 53 秒，之后三次 62 到 77 秒（其中两次开跑前 GPU 上有约 11% 的其他负载），原因没查明，对外写「约一分钟」。训练逐位可复现。
 - 2026-12-04 `column_sum` 改成分段求和之后（求和顺序变了）：第 30 次更新 476.2 步，仍是首次超过 475；第 60 次 499.9；贪心 500.00（4096/4096）；采样 499.97（4095/4096）。用时 45 秒左右（三次都是 45.0 到 45.1 秒）。种子 1、2 没有重跑。
+
+## 性能迭代（2026-12-04 起；做下一版前先看）
+
+目标见「硬规矩」：不断提升性能，一版一版做，每版量速度，正确性不让步，验证通过后本地 commit。
+
+**量法。** M5 Max，batch 64，随机数据，同一进程里各模式交替量、取每步墙钟的中位数，跑前 `pgrep` 查游戏。三个配置：S = 上下文 64 / 宽 128 / 4 头 / 3 层（62 万参数），M = 128 / 192 / 6 / 4（184 万），L = 256 / 384 / 6 / 6（1,081 万）。脚本在当时会话的 scratchpad 里（app 退出会清空），要重量就照这个量法重写；每版都同时量「改动前」作对照，不要拿表里的旧数直接比。
+
+**各版结果**（half 后端的步/秒；CartPole 是示例默认配置 60 次更新的训练用时）：
+
+| 版本 | S | M | L | CartPole | 测试 | 做了什么 |
+|---|---|---|---|---|---|---|
+| 起点 `b9b59be` | 82.1 | 50.3 到 51.7 | 9.19 | 45.3 秒 | 917 | |
+| 1 | 168.3 | 55.4 | 9.43 | 42.2 秒 | 941 | 第 2 层攒 command buffer（16 次一交，≥ 16 MB 的立刻交）、launch 的参数处理精简、`_reap` 只看表头；GPT 示例标签在前向之前上传并打开 `set_isolate_large` |
+
+第 1 版的其他数字：mpp 后端 S 87.2 → 108.4，M、L 不变（28.1、3.65）；生成 2000 个字符 4.8 → 2.6 秒；MNIST 训练 0.8 → 0.5 秒；小 kernel 每次 launch 的主机开销 19.5 → 5.05 µs。攒不攒不改变任何数值：三个示例和 9 个速度配置的输出，改动前、n = 1、n = 16 逐字相同。
+
+**时间花在哪**（2026-12-04，Mythos 5.2 子 agent 在起点版本上逐 kernel 量的）：
+
+- S 是主机受限：每步 437 次 launch，每次约 24 µs，GPU 只忙一半。第 1 版之后 S 也变成 GPU 受限（墙钟 5.9 ms，GPU 忙 5.3 ms），再往下要两头一起减（减 launch 次数）。
+- M、L 是 GPU 受限，而且卡在内存带宽不在算力。L 每步绑定的 buffer 合计约 34 GB；GPU 实测带宽平台约 410 GB/s（64 MB 以上的 fill / copy / add / to_half 都在 396 到 413），光搬这些字节就要 83 ms，一步是 106 ms。要更快只能少搬字节，实现时把「每步绑定字节」当指标盯着。
+- L 的 GPU 时间：矩阵乘 40.6%，逐元素 16.5%，half 转换 14.0%，softmax 8.3%，column_sum 7.6%，LayerNorm 6.9%，permute 4.6%。
+- half 矩阵乘在实际形状上：形状好的 Linear 46 到 49 TFLOP/s，K = 1536 的 29 到 33（原因没查明），注意力的三个 bmm 只有 6.7 到 9.4（显式的 T×T float 矩阵每块 100 MB，内存受限）。
+- 上限估计（步/秒）：按现在的拆法、字节数不变，M 71、L 12.0；激活改 half 存加注意力融合，L 约 15 到 20（把握低）；只算矩阵乘，S 约 1,100、M 约 190、L 23.6。nanoGPT 同等大小在 A100 上 ≥ 28，按这些数看不到追平的路径。
+- CartPole：一次更新 742 ms，其中反向的 5 次 naive 矩阵乘占 596 ms（K = 2,048,000）；rollout 90 ms、3,504 次 launch，主机受限。
+
+**还没做的**（按预计收益排；「原型」是那个子 agent 在进程内打补丁量的，「估」没有端到端数字）：
+
+1. dW = Aᵀ·dC 拆 K：输出只有 4 到 144 个 threadgroup，GPU 喂不饱；K 切 8 段当一批算再加起来。段数 ≥ 64 时求和比省下的多，这是以前试过又撤回的原因。原型配合攒批 M +16% 到 18%，L +2% 到 3%。
+2. Linear 的 epilogue：`matmul2d` 的结果先落在 `cooperative_tensor`，在寄存器里加 bias、relu、残差再写出（可同时写 half 副本）。原型 S +8%、M +9%、L +10%，端到端 loss 逐位相同。坑：头文件示例里的 `get_mask` 实际叫 `is_valid_element`，`#pragma unroll full` 编不过；`get_multidimensional_index(i)` 的 [0] 是列、[1] 是行；tile ≥ 256 的 `cooperative_tensor` 有静默算错的报告，保持 64×64、4 个 SIMD-group。
+3. CartPole 换矩阵乘后端：mpp 实测一次更新 742 → 约 200 ms（第 1 版之上；全程 float32，只有求和顺序变，README 的数字要重跑）。half 在两百万行上的梯度下溢没验证，不建议直接用。
+4. 注意力不搬数据：带行距的 `tensor_inline` 直接在 [B·T × H·D] 上按头取子矩阵，省 8 次 permute/块。估 L +5% 到 6%，M +6%。只验了可行性；头文件没写 `matmul2d` 支持行距，要靠测试钉住。
+5. bias 梯度并进 dW：输入的 half 副本多带一列 1。估 L +4%，M 约 +10%。bias 梯度会改由舍入成 half 的梯度算。
+6. half 副本由产出它的 kernel 顺手写：估 L 省 5 到 7 ms。
+7. unscale 并进 column_sum：估 S +10%。
+8. column_sum 每段行数取 √rows：kernel 级 S 56 → 30 µs，没量端到端。
+9. W 的 half 副本前向转一次、反向复用：估 S +4%。放在反向闭包里，不挂在叶子上（见混合精度的约束）。
+10. 激活改用 half 存：估 L 到 15 到 20，大改。
+
+**试过、判断不值得做的：** 换 tile 形状或 SIMD-group 数（只有 K = 1536 的形状快 20% 到 25%，折合 L 1.4%）；column_sum 一次发射（大形状慢 2.5 到 2.9 倍）；并发 encoder 加 barrier（不比串行快）；按在途个数自适应提交；一次攒 64 或 256 次；改分配器（预热后新分配为 0）；词嵌入改查表；AdamW 合成一次发射；untracked 资源。
+
+**README 的速度数字**迭代期间不逐版更新（机制描述每版跟着改）：整轮做完统一重跑真实语料的 3000 / 6000 步、CartPole、MNIST、bench，再改两份 README。
 
 ## 环境
 

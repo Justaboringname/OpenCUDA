@@ -248,7 +248,7 @@ def test_training_does_not_leak_or_deadlock():
     循环 GC 关掉,所以只要有引用环、或者哪里留住了中间结果,显存就会涨(故意每步留住一个
     64×128 的隐藏层,300 步实测涨 9.4 MB)。小 buffer 漏了显存看不太出来(每步留住 1 个数的 loss,
     300 步只涨 0.12 MB),所以再数一遍活着的 DeviceBuffer 对象,一个都不许多。
-    这个规模下在途的 command buffer 实测最多二十几个,顶不到 64 的上限;顶到上限时只是阻塞,
+    每次 launch 一个 command buffer 时,这个规模下在途的实测最多二十几个,顶不到 64 的上限(攒着交时更少);顶到上限时只是阻塞,
     见 test_runtime 的 test_launch_blocks_at_64_in_flight。
     """
     model = MLP([784, 128, 10], seed=0)

@@ -139,6 +139,9 @@ print("  两个 kernel 是同一串式子。mandelbrot 允许编译器把一句�
       "\n  舍入两次;mandelbrot_split 不给它这个机会。集合边上的迭代是混沌的,差 1 个 ulp 也可能让逃逸时刻差很多步。")
 
 # 2. 两张大图。每张先跑一次预热,再跑 10 次取 GPU 时间的中位数(Launch.elapsed_ms,单个 command buffer)。
+#    第 2 层默认把多次 launch 攒进一个 command buffer,elapsed_ms 量的是整个 command buffer;
+#    这里先 set_launch_batch(1),每次 launch 一个 command buffer,量到的就是这一次。
+rt.set_launch_batch(1)
 W, H = 1920, 1280
 buf = rt.malloc(4 * W * H)
 for filename, (center, span, max_iter) in (("mandelbrot.png", ((-0.75, 0.0), 3.0, 500)), ("mandelbrot_zoom.png", ZOOM)):

@@ -209,9 +209,9 @@ launch = saxpy.launch(grid, block, np.uint32(n), a, d_x, d_y)
 | `cudaMalloc(&d_x, nbytes)` | `d_x = rt.malloc(nbytes)` | 一块 shared 存储模式的 Metal buffer,CPU 和 GPU 都能访问。先从缓存里拿同样字节数的,里面是旧数据 |
 | `cudaMemcpy(d_x, x, nbytes, cudaMemcpyHostToDevice)` | `rt.memcpy_htod(d_x, x)` | 先等之前的 kernel 跑完,再做普通拷贝 |
 | `cudaMemcpy(y, d_y, nbytes, cudaMemcpyDeviceToHost)` | `rt.memcpy_dtoh(y, d_y)` | 先等 GPU,再拷贝 |
-| `saxpy<<<grid, block>>>(n, a, d_x, d_y)` | `saxpy.launch(grid, block, np.uint32(n), a, d_x, d_y)` | 和 `<<<>>>` 一样是异步的,返回一个 `Launch` |
-| `cudaDeviceSynchronize()` | `rt.synchronize()` | kernel 出的错在这里报 |
-| `cudaEventElapsedTime(&ms, start, stop)` | `launch.elapsed_ms()` | 用这次发射在 GPU 上的开始、结束时间戳算 |
+| `saxpy<<<grid, block>>>(n, a, d_x, d_y)` | `saxpy.launch(grid, block, np.uint32(n), a, d_x, d_y)` | 和 `<<<>>>` 一样是异步的:录进开着的 command buffer 就返回,攒着一起提交;返回一个 `Launch` |
+| `cudaDeviceSynchronize()` | `rt.synchronize()` | 先把攒着的发射提交,再等;kernel 出的错在这里报 |
+| `cudaEventElapsedTime(&ms, start, stop)` | `launch.elapsed_ms()` | 用这次发射所在 command buffer 在 GPU 上的开始、结束时间戳算:攒批时是整批,量单次发射先 `rt.set_launch_batch(1)` |
 | `cudaFree(d_x)` | `rt.free(d_x)` | 真的还掉,不进缓存 |
 | `cudaMemPoolTrimTo`(用在 `cudaMallocAsync` 的内存池上) | `rt.empty_cache()` | 把缓存里没人用的 buffer 全部还掉;PyTorch 里是 `torch.cuda.empty_cache()` |
 | nvcc 或 NVRTC,再 `cuModuleGetFunction` | `rt.load_module("saxpy.metal").kernel("saxpy")` | 运行时从源码编译 |
@@ -231,12 +231,12 @@ GPU 耗时每次都不一样:只发射了一次,GPU 可能还没升频。正经�
 运行时这一层和 CUDA 不一样的地方(每一条都写在 `layer2_runtime.py` 的 docstring 里):
 
 - **统一内存。** `memcpy_htod` 只是统一内存里的一次普通拷贝,不走 PCIe(CPU 和独立显卡之间的总线)。它照样先等之前的 kernel 跑完,和 `cudaMemcpy` 在默认 stream 上的行为一样(stream 是 CUDA 里按顺序执行的一条 GPU 任务队列)。
-- **先录再交。** CUDA 一句 `<<<>>>` 就进了 stream。Metal 要从 queue 拿一个 command buffer,把 pipeline、buffer、threadgroup 个数录进去,再 commit。本仓库每次发射用一个 command buffer,里面只有一次 dispatch。
-- **顺序。** CUDA 同一个 stream 里的操作一个接一个执行。Metal 的 queue 只保证 command buffer 按 commit 的顺序*开始*。后一个 kernel 能读到前一个写完的结果,靠的是 buffer 上的 hazard tracking:Metal 记下哪个命令要写哪块 buffer,后面用到这块 buffer 的命令要等它写完才跑。所以结果和 CUDA 一样,但互不相干的几次发射在计时上可能重叠。
-- **报错。** `rt.synchronize()` 报出出错的 kernel 之后就清账。CUDA 里非法访存这类错是 sticky 的:之后所有 CUDA 调用都返回同一个错,只能重启进程。
+- **先录再交。** CUDA 一句 `<<<>>>` 就进了 stream。Metal 要从 queue 拿一个 command buffer,把 pipeline、buffer、threadgroup 个数录进去,再 commit。本仓库一直开着一个 command buffer,每次发射往里录一次 dispatch 就返回,攒满 16 次才 commit;一次发射绑定的 buffer 合计到 16 MB 时录完立刻 commit,这样大 kernel 之间仍能在 GPU 上重叠(`rt.set_isolate_large(True)` 让它不和前面攒着的小 kernel 同在一个 command buffer;哪种快看负载,GPT 示例打开了它);主机要等结果时(`synchronize()`、`memcpy_*`、`view()`)也先把攒着的 commit。每次发射都新建一个 command buffer 再 commit,主机开销大到训练小模型时 GPU 有一半时间在等。`rt.set_launch_batch(1)`(或环境变量 `OPENCUDA_LAUNCH_BATCH=1`)回到每次发射一个 command buffer。CUDA 的公开 API 里没有这种自动攒批;它一次交一串 kernel 的做法是 CUDA Graph,要先显式录成图。
+- **顺序。** CUDA 同一个 stream 里的操作一个接一个执行。同一个 command buffer 里的 dispatch 也按录入的顺序一个接一个执行(encoder 是默认的串行类型)。不同的 command buffer 之间,Metal 的 queue 只保证它们按 commit 的顺序*开始*。后一个 kernel 能读到前一个写完的结果,靠的是 buffer 上的 hazard tracking:Metal 记下哪个命令要写哪块 buffer,后面用到这块 buffer 的命令要等它写完才跑。所以结果和 CUDA 一样,但互不相干的几次发射在计时上可能重叠。
+- **报错。** `rt.synchronize()` 报出出错的 kernel 之后就清账。报错时列出出错的 command buffer 里有哪些 kernel,攒批时分不出是其中哪一个。CUDA 里非法访存这类错是 sticky 的:之后所有 CUDA 调用都返回同一个错,只能重启进程。
 - **浮点。** Metal 默认按 fast math 编译,允许编译器为了快而不守 IEEE 754 的规矩。本仓库改成 safe 模式加精确版数学函数,向 nvcc 的默认看齐。这样也不能保证和 nvcc 编出来的结果逐位相同,原因不止一处:两边的编译器可能把不同的乘加融合成 FMA;数学函数的误差上限不同(以 ULP 计,即最后一位上的单位);非规格化数(最贴近 0 的那些极小的数)和舍入方式的规定也不同,比如 Metal Shading Language 规范允许把非规格化数冲成 0。CUDA 方言垫片在 docstring 的「已知不保证」里列了这几条。
 - **缓存分配器。** `cudaMalloc` 自己不缓存;PyTorch 的缓存分配器在框架那一层。本仓库放在第 2 层,因为只有 `DeviceBuffer` 的析构能确定地知道「没人用了」:一块 `DeviceBuffer` 在 Python 里最后一个引用消失时,底层的 Metal buffer 进缓存,下次 `malloc` 同样的字节数时直接拿去用;显式的 `free()` 真的还掉。`empty_cache()` 把缓存全部还掉,对应 `torch.cuda.empty_cache()`;CUDA 运行时里最接近的是给 `cudaMallocAsync` 的内存池调 `cudaMemPoolTrimTo`。`memory_allocated()` 包含缓存,相当于 `torch.cuda.memory_reserved()`。为什么要缓存:每个运算的输出都是一块新 `malloc` 的 buffer,而 kernel 往新分配的内存里写只有约 50 GB/s(100 MB 一块,新的 2.3 毫秒,复用的 0.35 毫秒);没有缓存时,GPT 用 half 训练在最大的那个配置上只比用 float32 的 `mpp` 快 7% 到 10%,在小一些的配置上还不如它。
-- **回收的内存里是旧数据,也可能还有人在用。** `cudaMalloc` 也不清零(文档原话 "The memory is not cleared"),所以每个 kernel 都把输出整块写满,不指望它一开始是 0。回收的 buffer 可能还被排队中的 kernel 读写着:GPU 上,新的读写靠 hazard tracking 排在它们后面,结果是对的;主机上,`view()` 先 `synchronize()` 再给出视图,给出过视图的 buffer 不进缓存。代价是本来能在 GPU 上重叠的 kernel 被串成一条:所以超过 256 MB 的单块不缓存(否则 CartPole 慢 13%),用 `naive` 矩阵乘训练 GPT 仍慢 5% 到 9%。缓存的总量上限是 GPU 建议工作集的四分之一(测试机上是 7.0 GiB)。缓存不淘汰用不到的大小,分配失败时也不会先清掉缓存再试一次。
+- **回收的内存里是旧数据,也可能还有人在用。** `cudaMalloc` 也不清零(文档原话 "The memory is not cleared"),所以每个 kernel 都把输出整块写满,不指望它一开始是 0。回收的 buffer 可能还被排队中的 kernel 读写着:GPU 上,新的读写排在它们后面(同一个 command buffer 里按录入顺序执行,不同 command buffer 之间靠 hazard tracking),结果是对的;主机上,`view()` 先 `synchronize()` 再给出视图,给出过视图的 buffer 不进缓存。代价是本来能在 GPU 上重叠的 kernel 被串成一条:所以超过 256 MB 的单块不缓存(否则 CartPole 慢 13%),用 `naive` 矩阵乘训练 GPT 仍慢 5% 到 9%。缓存的总量上限是 GPU 建议工作集的四分之一(测试机上是 7.0 GiB)。缓存不淘汰用不到的大小,分配失败时也不会先清掉缓存再试一次。
 
 ### 训练一个 MNIST 分类器
 
@@ -274,7 +274,7 @@ epoch 1:平均 loss 0.2636,训练 0.8 秒(78360 样本/秒)
 |:--|:--|:--|
 | 4 框架 | 每个运算(矩阵乘、加 bias、ReLU、交叉熵)在 GPU 上算出结果,同时在结果上记两样东西:输入是谁,以及一个把结果的梯度换算成输入梯度的小函数。连起来就是计算图。`backward()` 给这张图排序(用显式的栈,不用递归),倒着走一遍,给每个参数一个新的 `.grad`。然后 `SGD.step()` 原地更新每个参数:`p ← p − lr·grad`。 | `layer4_autograd.py`、`layer4_nn.py` |
 | 3 库 | 每次调用挑好 kernel、算好 grid、发射。矩阵乘默认用 `naive` 后端。反向传播时,`transpose` 先显式做出转置矩阵,再交给同一个矩阵乘。参数更新是每个参数一次 `saxpy`。 | `layer3_blas.py` |
-| 2 运行时 | 每次发射一个 command buffer。顺序靠 hazard tracking:更新某个权重之前,要等所有读这个权重的 kernel 跑完。`item()` 会等之前提交的所有 kernel 跑完。 | `layer2_runtime.py` |
+| 2 运行时 | 发射攒进一个 command buffer,16 次一交。同一个 command buffer 里按录入顺序执行;command buffer 之间的顺序靠 hazard tracking:更新某个权重之前,要等所有读这个权重的 kernel 跑完。`item()` 会等之前提交的所有 kernel 跑完。 | `layer2_runtime.py` |
 | 1 kernel | `matmul_naive.metal`、`bias.metal`、`elementwise.metal`(ReLU、它的反向,以及反向传播起步时填 1 的 fill)、`softmax_xent.metal`、`reduce_sum.metal`、`transpose.metal`、`saxpy.metal` 里的 kernel。 | `layer1_kernels/` |
 
 和 PyTorch 故意不同的地方(每一条都写在对应的代码旁边):

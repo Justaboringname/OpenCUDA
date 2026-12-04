@@ -44,6 +44,9 @@ saxpy = rt.load_module("saxpy.metal").kernel("saxpy")
 #    CUDA: saxpy<<<(n + 255) / 256, 256>>>(n, a, d_x, d_y);
 block = 256
 grid = (n + block - 1) // block
+# 第 2 层默认把多次 launch 攒进一个 command buffer 再提交,第 8 步的计时量的是整个 command buffer。
+# 这里只想量这一次 launch,先设成每次 launch 一个 command buffer(CUDA 里没有这一步)。
+rt.set_launch_batch(1)
 launch = saxpy.launch(grid, block, np.uint32(n), a, d_x, d_y)
 # launch 是异步的,走到这一行时 GPU 可能还在算。
 

@@ -9,7 +9,9 @@
   buffer 在 GPU 上的开始、结束时刻(第 2 层 Launch.gpu_times()),一次矩阵乘的时间 = 它发出的 launch 的
   时间区间的并集长度。只有 mpp_half 一次发三个:A、B 各一次 float→half 转换,加一次乘法,表里的数含转换。
   两次转换互不依赖,在 GPU 上同时跑,直接相加会把重叠的部分算两遍(复核时测得 N = 1024 到 4096 时多算
-  12% 到 27%),所以取并集。一个 command buffer 只装一次 dispatch,数里含 command buffer 自身的少量固定开销。
+  12% 到 27%),所以取并集。整个 bench 开头 rt.set_launch_batch(1):第 2 层默认把多次 launch 攒进一个 command buffer,
+  那样 gpu_times() 量到的是整批;这里每次 launch 一个 command buffer、只装一次 dispatch,数里含 command buffer 自身的
+  少量固定开销。
   同一批的各次写同一个 C,hazard tracking 让后一次等前一次写完,调用之间不重叠(复核实测只发一个 launch 的
   后端,相邻两个 command buffer 的区间最多重叠约 0.4 微秒)。每个点都核对:整批的并集 / 次数和每次并集之和
   / 次数差出 2% 以上就打印。
@@ -191,6 +193,7 @@ def main():
     warm_s = 0.1 if args.quick else 0.3
     out = args.out or os.path.join(ROOT, "bench", "results",
                                    "matmul_ladder_quick.json" if args.quick else "matmul_ladder.json")
+    rt.set_launch_batch(1)   # 每次 launch 一个 command buffer:GPU 时间按 launch 量,见开头的说明
 
     util_before = gpu_utilization()   # 在本进程用 GPU 之前读
     print(f"{rt.device_name()},{sysctl('hw.model')},macOS {platform.mac_ver()[0]};每点预热 {warm_s} 秒,"
@@ -273,7 +276,7 @@ def main():
                     "gpu": rt.device_name(), "macos": platform.mac_ver()[0], "python": platform.python_version(),
                     "numpy": np.__version__, "mlx": mlx_version},
         "settings": {"sizes": sorted(sizes), "backends": names, "iters": iters, "batches": BATCHES, "warmup_s": warm_s,
-                     "max_ms": args.max_ms, "quick": args.quick},
+                     "max_ms": args.max_ms, "quick": args.quick, "launch_batch": rt.LAUNCH_BATCH},
         "gpu_utilization": {"before": util_before, "after_1s_idle": util_after},
         "method": "见 bench/matmul_ladder.py 开头的 docstring。gpu_ms:连续提交时每次矩阵乘发出的 launch 的 GPU 时间区间"
                   "的并集(mpp_half 含两次 float→half 转换);wall_ms:每次调完就等的墙钟;batch_wall_ms:一批的总墙钟 / 次数;"
