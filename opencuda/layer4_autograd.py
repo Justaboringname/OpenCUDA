@@ -21,6 +21,7 @@ import math
 import numpy as np
 
 from . import layer3_blas as blas
+from . import layer4_half as half   # 矩阵乘用哪个后端、混合精度,见那个文件
 
 _grad_enabled = True
 
@@ -54,6 +55,7 @@ class Tensor:
         self.grad = None
         self._parents = parents          # 算出我的那些输入
         self._backward = backward_fn     # 收到我的梯度,返回每个输入的梯度(不需要的给 None)
+        self._half = None                # 混合精度时我的 half 副本,见 layer4_half.py
 
     @property
     def size(self):
@@ -98,12 +100,12 @@ class Tensor:
         # 1. 拓扑排序。倒过来走时,轮到一个节点,用到它的节点都已经处理过,它的梯度已经收齐了。
         order = _topological_order(self)
         # 2. 倒着走。grads 只活在这一次 backward 里,键是节点的 id,值是 DeviceBuffer。
-        grads = {id(self): blas.full(1, 1.0)}   # d loss / d loss = 1
+        grads = {id(self): blas.full(1, half.loss_scale())}   # d loss / d loss = 1;混合精度时先乘缩放,见 layer4_half
         for node in reversed(order):
             grad = grads.pop(id(node), None)
             if node._backward is None:           # 叶子:参数拿到 .grad,输入数据什么都不用做
                 if grad is not None and node.requires_grad:
-                    node.grad = Tensor(grad, node.shape)
+                    node.grad = Tensor(half.unscale(grad, node.size), node.shape)
                 continue
             backward_fn, parents = node._backward, node._parents
             node._parents, node._backward = (), _graph_freed   # 拆图,见模块 docstring
@@ -155,17 +157,22 @@ def _result(buf, shape, parents, backward_fn):
 
 def matmul(a, b):
     """a[M×K] @ b[K×N],对应 torch.matmul。反向:dA = dC·Bᵀ,dB = Aᵀ·dC。
-    转置是显式做出来的新矩阵,闭包返回后就没人引用,自动回收。"""
+    转置是显式做出来的新矩阵,闭包返回后就没人引用,自动回收。
+    用第 3 层哪个后端由 layer4_half.set_matmul 定(默认 naive);选 "half" 时前向、反向都交给 layer4_half.matmul。"""
     _floats(a, b)
     (M, K), (K2, N) = a.shape, b.shape
     if K != K2:
         raise ValueError(f"matmul 形状对不上:{a.shape} @ {b.shape}")
-
-    def backward(grad):
-        da = blas.matmul(grad, blas.transpose(b.buf, K, N), M, K, N) if a.requires_grad else None
-        db = blas.matmul(blas.transpose(a.buf, M, K), grad, K, N, M) if b.requires_grad else None
-        return da, db
-    return _result(blas.matmul(a.buf, b.buf, M, N, K), (M, N), (a, b), backward)
+    backend = half.matmul_backend()
+    if backend == "half":
+        out, backward = half.matmul(a, b, M, N, K)
+    else:
+        def backward(grad):
+            da = blas.matmul(grad, blas.transpose(b.buf, K, N), M, K, N, backend) if a.requires_grad else None
+            db = blas.matmul(blas.transpose(a.buf, M, K), grad, K, N, M, backend) if b.requires_grad else None
+            return da, db
+        out = blas.matmul(a.buf, b.buf, M, N, K, backend)
+    return _result(out, (M, N), (a, b), backward)
 
 
 def add_bias(x, b):

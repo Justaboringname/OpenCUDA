@@ -15,6 +15,7 @@ import numpy as np
 
 from . import layer3_blas as blas
 from . import layer3_transformer as lt
+from . import layer4_half as half
 from .layer4_autograd import Tensor, _floats, _result
 from .layer4_nn import Linear
 
@@ -96,12 +97,16 @@ def merge_heads(x, batch):
 def bmm(a, b, transpose_b=False):
     """a (n, M, K) 和 b (n, K, N) 逐组相乘,得 (n, M, N),对应 torch.bmm(a, b)。transpose_b 时 b 是
     (n, N, K),算 a·bᵀ,对应 torch.bmm(a, b.transpose(1, 2))。
-    反向:C = A·B 时 dA = dC·Bᵀ、dB = Aᵀ·dC;C = A·Bᵀ 时 dA = dC·B、dB = dCᵀ·A。转置都只是换步长。"""
+    反向:C = A·B 时 dA = dC·Bᵀ、dB = Aᵀ·dC;C = A·Bᵀ 时 dA = dC·B、dB = dCᵀ·A。转置都只是换步长。
+    layer4_half.set_matmul("half") 时前向、反向都交给 layer4_half.bmm(混合精度),其余后端都用这里的 float32 kernel。"""
     _floats(a, b)
     (n, M, K), (n2, P, Q) = a.shape, b.shape
     N, K2 = (P, Q) if transpose_b else (Q, P)
     if n != n2 or K != K2:
         raise ValueError(f"bmm 形状对不上:{a.shape} 和 {b.shape}(transpose_b={transpose_b})")
+    if half.matmul_backend() == "half":
+        out, backward = half.bmm(a, b, n, M, N, K, transpose_b)
+        return _result(out, (n, M, N), (a, b), backward)
 
     def backward(grad):
         if transpose_b:

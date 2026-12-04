@@ -353,6 +353,7 @@ def test_malloc_free_does_not_leak():
 def test_view_is_zero_copy_and_outlives_free():
     gc.collect()
     rt.synchronize()
+    rt.empty_cache()   # 否则 malloc 可能拿到缓存里现成的一块,显存一点不涨
     before = rt.memory_allocated()
     buf = rt.malloc(4 << 20)
     v = buf.view(np.float32, 8)
@@ -377,3 +378,203 @@ def test_view_bounds():
         buf.view(np.float32, 5)
     with pytest.raises(TypeError, match="float64"):
         buf.view(np.float64, 2)
+
+
+# ------------------------------------------------------------------ 缓存分配器
+
+def test_dropped_buffer_is_reused():
+    """最后一个引用消失时,底层 MTLBuffer 进缓存;下次 malloc 同样字节数时拿到的就是它,别的字节数拿不到。"""
+    gc.collect()
+    rt.empty_cache()
+    a = rt.malloc(4096)
+    mtl = a._mtl
+    del a
+    assert rt._cached_bytes == 4096 and rt._cache[4096] == [mtl]
+    other = rt.malloc(4100)
+    assert other._mtl is not mtl
+    b = rt.malloc(4096)
+    assert b._mtl is mtl and rt._cached_bytes == 0
+
+
+def test_free_view_and_limit_skip_the_cache(monkeypatch):
+    """不进缓存的三种:显式 free 过的(真的还掉,和 cudaFree 一样);给出过 view() 的(视图还拿着这块内存,
+    再发出去就和别人的数据重叠);缓存放不下的(超过 CACHE_LIMIT 的那一块直接还掉,已经在里面的不动)。"""
+    gc.collect()
+    rt.empty_cache()
+    a = rt.malloc(4096)
+    rt.free(a)
+    del a
+    v = rt.malloc(4096)
+    view = v.view(np.float32, 4)
+    del v
+    assert rt._cached_bytes == 0 and view.base.owner is not None
+    monkeypatch.setattr(rt, "CACHE_LIMIT", 6000)
+    x, y = rt.malloc(4096), rt.malloc(4096)
+    del x
+    del y   # 4096 + 4096 > 6000:第二块放不下
+    assert rt._cached_bytes == 4096 and len(rt._cache[4096]) == 1
+    monkeypatch.setattr(rt, "CACHE_BLOCK_LIMIT", 5000)
+    small, big = rt.malloc(1024), rt.malloc(5004)
+    del small
+    del big   # 5004 > CACHE_BLOCK_LIMIT:单块太大,总量放得下也不进缓存;小的那块照常进
+    assert rt._cached_bytes == 4096 + 1024 and 5004 not in rt._cache
+    monkeypatch.setattr(rt, "CACHE_LIMIT", 0)
+    rt.empty_cache()
+    del view
+    z = rt.malloc(4096)
+    del z
+    assert rt._cached_bytes == 0   # CACHE_LIMIT = 0:不缓存
+
+
+def test_internal_copies_do_not_block_caching():
+    """memcpy_htod / memcpy_dtoh / to_device / to_host 里拷完就丢的临时视图不算「给出过视图」:上传的输入照样能进缓存。"""
+    gc.collect()
+    rt.empty_cache()
+    x = np.arange(1000, dtype=np.float32)
+    buf = rt.to_device(x)
+    rt.memcpy_htod(buf, x)
+    np.testing.assert_array_equal(rt.to_host(buf, np.float32, 1000), x)
+    rt.memcpy_dtoh(np.empty(1000, np.float32), buf)
+    assert not buf._viewed
+    del buf
+    assert rt._cached_bytes == 4000
+
+
+def test_empty_cache_gives_memory_back():
+    """缓存里的 buffer 算在 memory_allocated() 里(相当于 PyTorch 的 memory_reserved);empty_cache() 之后才还回去。"""
+    gc.collect()
+    rt.synchronize()
+    rt.empty_cache()
+    before = rt.memory_allocated()
+    bufs = [rt.malloc(16 << 20) for _ in range(4)]
+    del bufs
+    assert rt._cached_bytes == 64 << 20
+    assert rt.memory_allocated() - before >= (64 << 20)
+    rt.empty_cache()
+    assert rt.memory_allocated() - before < (1 << 20)
+
+
+def test_reused_buffer_waits_for_queued_work():
+    """缓存里的 buffer 可能还被排队中的 kernel 读写着。
+    读:先发一个要跑一阵的矩阵乘读 X,放掉 X,马上 malloc 同样字节数(拿到的就是 X),用 fill 往里写别的数。
+    写:先发一个矩阵乘写 C,放掉 C,马上拿回来用 fill 写。中间都不同步。
+    矩阵乘必须读到旧的 X;C 最后必须是 fill 写的值。靠的是 tracked 资源:后提交的写要等先提交的读、写做完。
+    数值都是小整数,float32 精确表示,逐位比较。"""
+    gc.collect()
+    rt.empty_cache()
+    n = 1024
+    A = (np.arange(n * n) % 5 - 2).astype(np.float32).reshape(n, n)
+    B = (np.arange(n * n) % 3 - 1).astype(np.float32).reshape(n, n)
+    dA, dB, C = rt.to_device(A), rt.to_device(B), rt.malloc(4 * n * n)
+    matmul = rt.load_module("matmul_naive.metal").kernel("matmul_naive")
+    fill = rt.load_module("elementwise.metal").kernel("fill")
+    args = (np.uint32(n), np.uint32(n), np.uint32(n))
+    matmul.launch((n // 16, n // 16), (16, 16), *args, dA, dB, C)   # 读 B
+    old_B = dB._mtl
+    del dB
+    reused = rt.malloc(4 * n * n)
+    assert reused._mtl is old_B
+    fill.launch(n * n // 256, 256, np.uint32(n * n), np.float32(1000.0), reused)
+    D = rt.malloc(4 * n * n)
+    matmul.launch((n // 16, n // 16), (16, 16), *args, dA, reused, D)   # 写 D
+    old_D = D._mtl
+    del D
+    again = rt.malloc(4 * n * n)
+    assert again._mtl is old_D
+    fill.launch(n * n // 256, 256, np.uint32(n * n), np.float32(7.0), again)
+    with np.errstate(all="ignore"):   # 本机 numpy 的 Accelerate matmul 会报假的浮点警告,见 test_kernels
+        want = A.astype(np.float64) @ B.astype(np.float64)
+    np.testing.assert_array_equal(rt.to_host(C, np.float32, (n, n)), want)
+    np.testing.assert_array_equal(rt.to_host(reused, np.float32, n * n), 1000.0)
+    np.testing.assert_array_equal(rt.to_host(again, np.float32, n * n), 7.0)
+
+
+def test_view_of_reused_buffer_waits_for_queued_work():
+    """malloc 从缓存拿到的 buffer,上一个用户排队中的矩阵乘可能还在读它。这时从主机往视图里写,不能改到那次矩阵乘
+    读的数据:view() 先 synchronize()。少了这一步,下面的 C 会算错(复核时实测 max|err| = 3003)。"""
+    gc.collect()
+    rt.empty_cache()
+    n = 1024
+    A = (np.arange(n * n) % 5 - 2).astype(np.float32).reshape(n, n)
+    B = (np.arange(n * n) % 3 - 1).astype(np.float32).reshape(n, n)
+    dA, dB, C = rt.to_device(A), rt.to_device(B), rt.malloc(4 * n * n)
+    rt.load_module("matmul_naive.metal").kernel("matmul_naive").launch(
+        (n // 16, n // 16), (16, 16), np.uint32(n), np.uint32(n), np.uint32(n), dA, dB, C)   # 读 B
+    old_B = dB._mtl
+    del dB
+    reused = rt.malloc(4 * n * n)
+    assert reused._mtl is old_B
+    reused.view(np.float32, n * n)[:] = 1000.0
+    with np.errstate(all="ignore"):   # 本机 numpy 的 Accelerate matmul 会报假的浮点警告,见 test_kernels
+        want = A.astype(np.float64) @ B.astype(np.float64)
+    np.testing.assert_array_equal(rt.to_host(C, np.float32, (n, n)), want)
+
+
+def _workloads():
+    """毒化测试用的几样训练:MNIST 那样的 MLP 走 3 步 SGD;小 GPT 走 3 步 AdamW(naive 和 half 各一次);
+    强化学习 2 次更新。返回每一步的 loss 和最后的全部参数。数据是随机的,不读 data/。"""
+    from opencuda import layer4_half as half
+    from opencuda.layer4_autograd import Tensor, cross_entropy
+    from opencuda.layer4_nn import MLP, SGD
+    from opencuda.layer4_rl import reinforce_loss, rollout
+    from opencuda.layer4_transformer import GPT, AdamW
+    r = np.random.default_rng(0)
+    out = []
+    mlp = MLP([784, 128, 10], seed=0)
+    opt = SGD(mlp.parameters(), lr=0.1)
+    x, y = Tensor.from_numpy(r.random((64, 784), dtype=np.float32)), Tensor.from_numpy(r.integers(0, 10, 64).astype(np.uint32))
+    for _ in range(3):
+        loss = cross_entropy(mlp(x), y)
+        loss.backward()
+        opt.step()
+        out.append(loss.numpy())
+    out += [p.numpy() for p in mlp.parameters()]
+    for mode in ("naive", "half"):
+        previous = half.set_matmul(mode)
+        try:
+            gpt = GPT(11, 16, width=32, heads=4, layers=2, seed=1)
+            opt = AdamW(gpt.parameters(), lr=1e-2)
+            idx, t = r.integers(0, 11, (4, 16)), Tensor.from_numpy(r.integers(0, 11, 64).astype(np.uint32))
+            for _ in range(3):
+                loss = cross_entropy(gpt(idx), t)
+                loss.backward()
+                opt.step()
+                out.append(loss.numpy())
+            out += [p.numpy() for p in gpt.parameters()]
+        finally:
+            half.set_matmul(previous)
+    policy = MLP([4, 16, 2], seed=0)
+    opt = AdamW(policy.parameters(), lr=1e-2, weight_decay=0.0)
+    for _ in range(2):
+        ep = rollout(policy, r.uniform(-0.05, 0.05, (32, 4)).astype(np.float32), 30, r.random((32, 30), dtype=np.float32))
+        loss = reinforce_loss(policy, ep)
+        loss.backward()
+        opt.step()
+        out += [loss.numpy(), ep.rewards.numpy(), ep.actions.numpy()]
+    return out + [p.numpy() for p in policy.parameters()]
+
+
+def test_poisoned_cache_changes_nothing(monkeypatch):
+    """缓存发出去的 buffer 里是旧数据,新分配的是全 0。哪个 kernel 要是没把输出整块写满、靠「新 buffer 是 0」才算对,
+    换成缓存就会悄悄算错。这里把从缓存拿出来的 buffer 先整块填成 0xFF 再交出去(float32、half 都是 NaN,uint32 是
+    2³² - 1),跑 MNIST、小 GPT(naive、half)、强化学习几步,结果要和关掉缓存(每次新分配、全 0)时逐位相同。"""
+    monkeypatch.setattr(rt, "CACHE_LIMIT", 0)
+    rt.empty_cache()
+    clean = _workloads()
+    monkeypatch.undo()
+    real_malloc, poisoned = rt.malloc, []
+
+    def malloc(nbytes):
+        before = rt._cached_bytes
+        buf = real_malloc(nbytes)
+        if rt._cached_bytes < before:   # 从缓存里拿的
+            rt.synchronize()            # 可能还有排队的 kernel 在用它,先等它们做完再改(只为测试)
+            buf._host(np.uint8, nbytes)[:] = 0xFF
+            poisoned.append(nbytes)
+        return buf
+    monkeypatch.setattr(rt, "malloc", malloc)
+    dirty = _workloads()
+    assert len(poisoned) > 1000   # 真的复用了不少
+    assert len(clean) == len(dirty)
+    for a, b in zip(clean, dirty):
+        np.testing.assert_array_equal(a, b)

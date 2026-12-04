@@ -142,16 +142,25 @@ def test_add_bias(rows, cols, block):
     assert_tail_untouched(out, rows * cols, block)
 
 
-@pytest.mark.parametrize("rows,cols", SHAPES + [(1000, 3)])
+@pytest.mark.parametrize("rows,cols", SHAPES + [(1000, 3), (256, 7), (257, 7), (70000, 5)])
 @pytest.mark.parametrize("block", [96, 256])
 def test_column_sum(rows, cols, block):
+    """一轮:每列 256 行一段,第 g 段第 c 列的和写在 out[g·cols + c]。和 numpy 逐段比;rows ≤ 256 时只有一段,
+    就是整列的和。段数不整除 block,尾巴按多出来的线程最远会写到哪里留。"""
     x = rand(rows, cols)
-    out = out_with_tail(cols, block)
+    segments = blocks_for(rows, 256)
+    out = out_with_tail(segments * cols, block)
     k = rt.load_module("bias.metal").kernel("column_sum")
-    k.launch(blocks_for(cols, block), block, np.uint32(rows), np.uint32(cols), rt.to_device(x), out)
-    want = x.astype(np.float64).sum(axis=0)
-    np.testing.assert_allclose(rt.to_host(out, np.float32, cols), want, rtol=1e-5, atol=1e-5 * np.sqrt(rows))
-    assert_tail_untouched(out, cols, block)
+    k.launch(blocks_for(segments * cols, block), block, np.uint32(rows), np.uint32(cols), rt.to_device(x), out)
+    want = np.add.reduceat(x.astype(np.float64), np.arange(0, rows, 256), axis=0)   # [segments × cols]
+    got = rt.to_host(out, np.float32, (segments, cols))
+    np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5 * np.sqrt(min(rows, 256)))
+    assert_tail_untouched(out, segments * cols, block)
+    if rows <= 256:   # 一个线程从第 0 行顺着加到最后一行:和改成分段之前的写法逐位相同
+        serial = np.zeros(cols, np.float32)
+        for r in range(rows):
+            serial += x[r]
+        np.testing.assert_array_equal(got[0], serial)
 
 
 # ------------------------------------------------------------------ softmax_xent

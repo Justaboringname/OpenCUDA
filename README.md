@@ -18,7 +18,7 @@
 
 </div>
 
-OpenCUDA is an open-source, CUDA-like GPU stack for Apple silicon, written from scratch: its own infrastructure for small-scale pre-training and reinforcement learning on the Apple GPU. It has the same four layers as the CUDA stack (kernels, a runtime, libraries, a framework), built on Metal. On an M5 Max it trains an MNIST classifier to 96.12% in about a second, pre-trains a character-level GPT in under two minutes, and teaches a policy to balance CartPole in about a minute with 4,096 environments simulated in parallel on the GPU.
+OpenCUDA is an open-source, CUDA-like GPU stack for Apple silicon, written from scratch: its own infrastructure for small-scale pre-training and reinforcement learning on the Apple GPU. It has the same four layers as the CUDA stack (kernels, a runtime, libraries, a framework), built on Metal. On an M5 Max it trains an MNIST classifier to 96.12% in about a second, pre-trains a character-level GPT in about 40 seconds, and teaches a policy to balance CartPole in about 45 seconds with 4,096 environments simulated in parallel on the GPU.
 
 Written by Claude Mythos 5.2; see [Who wrote this](#who-wrote-this).
 
@@ -27,8 +27,8 @@ The code's comments, docstrings and program output are in Chinese. This README i
 ## What you can do with it
 
 - **Train an MNIST classifier.** A 784 → 128 → 10 network trains for one epoch in about a second and reaches 96.12% test accuracy, with the forward pass, backward pass and updates all on the GPU. See [Train an MNIST classifier](#train-an-mnist-classifier).
-- **Pre-train a small GPT.** A character-level GPT with 624,081 parameters trains on 2.6 million characters of Plato and Aristotle for 3,000 steps in 101.3 seconds and reaches a validation loss of 1.2218 nats, against 1.5704 for a table that counts what follows each 3 characters. See [Pre-train a small GPT](#pre-train-a-small-gpt).
-- **Reinforcement learning with the environments on the GPU.** 4,096 CartPole environments run in parallel on the GPU, and a policy learns with REINFORCE. With seed 0, the average episode first passes 475 steps (the reward threshold Gymnasium registers for CartPole-v1) at update 30, and after 60 updates, about a minute, the policy taking its most likely action keeps the pole up for the full 500 steps in all 4,096 fresh test episodes; seeds 1 and 2 pass 475 at updates 39 and 36. See [Reinforcement learning](#reinforcement-learning-4096-cartpole-environments).
+- **Pre-train a small GPT.** A character-level GPT with 624,081 parameters trains on 2.6 million characters of Plato and Aristotle for 3,000 steps in 37.7 seconds and reaches a validation loss of 1.2206 nats, against 1.5704 for a table that counts what follows each 3 characters. Training uses mixed precision by default: the two inputs of each matrix multiply are converted to half precision and multiplied with Metal 4's `matmul2d`, and everything else stays float32. See [Pre-train a small GPT](#pre-train-a-small-gpt) and [Training speed](#training-speed).
+- **Reinforcement learning with the environments on the GPU.** 4,096 CartPole environments run in parallel on the GPU, and a policy learns with REINFORCE. With seed 0, the average episode first passes 475 steps (the reward threshold Gymnasium registers for CartPole-v1) at update 30, and after 60 updates, about 45 seconds, the policy taking its most likely action keeps the pole up for the full 500 steps in all 4,096 fresh test episodes; seeds 1 and 2 pass 475 at updates 39 and 36. See [Reinforcement learning](#reinforcement-learning-4096-cartpole-environments).
 - **Write your own kernels,** in Metal Shading Language, or in a small subset of CUDA C++ that a shim translates into it. See [Write a kernel](#write-a-kernel-saxpy) and [Write kernels in CUDA C++](#write-kernels-in-cuda-c-the-dialect-shim).
 - **Multiply matrices at up to 32,581 GFLOP/s.** Eight versions of the same matrix multiply go from 1,107 GFLOP/s for the plain kernel to 32,581 for Metal 4's `matmul2d` on half-precision inputs (N = 2048, M5 Max). That the fastest one uses M5's Neural Accelerators is inferred from its throughput, not observed. See [Performance](#performance-eight-ways-to-multiply-matrices).
 
@@ -36,7 +36,7 @@ The code's comments, docstrings and program output are in Chinese. This README i
 
 It is an open-source GPU compute stack for Apple silicon, organized in the same layers as CUDA, with what it takes to pre-train small models and to do reinforcement learning on the GPU. It is an independent implementation written from scratch: it shares no code with NVIDIA's CUDA, and it cannot run existing CUDA binaries.
 
-- **What it is.** Kernels written in Metal Shading Language (MSL, the C++-based language Metal kernels are written in), a runtime built on the Metal API, libraries of operations, and a framework with autograd, layers and optimizers; on top of them, a small GPT and a CartPole environment that runs on the GPU for reinforcement learning. Counting comments but not tests, examples or the benchmark, the four core layers are about 2,400 lines of Python and MSL, the GPT parts about 700 and the RL parts about 570. That is enough to train three models end to end on the GPU: a two-layer network on MNIST, a small GPT and a CartPole policy. Every kernel file shows the equivalent CUDA next to the Metal code, and every runtime function says which CUDA call it stands for, so the code is easy to follow for anyone who knows CUDA, and meant to be read top to bottom.
+- **What it is.** Kernels written in Metal Shading Language (MSL, the C++-based language Metal kernels are written in), a runtime built on the Metal API, libraries of operations, and a framework with autograd, layers and optimizers; on top of them, a small GPT, a CartPole environment that runs on the GPU for reinforcement learning, and mixed precision that lets matrix multiplies use half-precision inputs. Counting comments but not tests, examples or the benchmark, the four core layers are about 2,500 lines of Python and MSL, the GPT parts about 730, the RL parts about 570 and the mixed-precision parts about 270. That is enough to train three models end to end on the GPU: a two-layer network on MNIST, a small GPT and a CartPole policy. Every kernel file shows the equivalent CUDA next to the Metal code, and every runtime function says which CUDA call it stands for, so the code is easy to follow for anyone who knows CUDA, and meant to be read top to bottom.
 - **What it doesn't do.** It can't run existing CUDA programs: neither CUDA binaries nor unmodified CUDA projects (PyTorch's CUDA backend, for example). The CUDA dialect shim translates only a deliberately small subset of CUDA C++, to show how thin the difference is, not to run real programs. If you want existing CUDA code to run on a Mac, look at [CuMetal](https://github.com/Lulzx/cuda-metal), which compiles supported CUDA C++ and PTX into Metal kernels, and [mvcc](https://github.com/doximity/mvcc), an nvcc-compatible compiler plus a CUDA runtime built on Metal 4. OpenCUDA is also small on purpose: only a handful of operations, float32 only, one GPU.
 - **The name.** *Open* means open source: everything from the kernels up is in this repository, under the MIT license. The Python package is `opencuda`.
 - **Trademarks.** CUDA is a trademark of NVIDIA Corporation; the name uses it only to say which stack this project's layers mirror. The project is not affiliated with or endorsed by NVIDIA or Apple.
@@ -46,9 +46,9 @@ It is an open-source GPU compute stack for Apple silicon, organized in the same 
 You need a Mac and Python with numpy and pyobjc-core; the MNIST example also needs the MNIST files, and the GPT a text file to train on (optional: without one it uses the zsh manual on your Mac). Everything was tested on one machine only, so apart from the Metal 4 line, the list below says what was tested, not what is known to be the minimum.
 
 - **Mac.** Tested only on an Apple-silicon Mac: an M5 Max (`Mac17,14`) with macOS 27.2.1. Other Macs were not tried.
-- **Metal 4 for the two fastest matrix multiplies.** Levels 6 and 7 of the [matrix-multiply benchmark](#performance-eight-ways-to-multiply-matrices) compile as Metal Shading Language 4.0, which needs macOS 26.0 or later: [Apple's documentation](https://developer.apple.com/documentation/metal/mtllanguageversion/version4_0) lists it as introduced in macOS 26.0, and the macOS SDK header `MTLLibrary.h` marks `MTLLanguageVersion4_0` as `API_AVAILABLE(macos(26.0))`. Older systems were not tested.
+- **Metal 4 for the two fastest matrix multiplies and for the GPT example's default training.** Levels 6 and 7 of the [matrix-multiply benchmark](#performance-eight-ways-to-multiply-matrices), and the mixed-precision matrix multiply the GPT example trains with by default (`--matmul half`), compile as Metal Shading Language 4.0, which needs macOS 26.0 or later: [Apple's documentation](https://developer.apple.com/documentation/metal/mtllanguageversion/version4_0) lists it as introduced in macOS 26.0, and the macOS SDK header `MTLLibrary.h` marks `MTLLanguageVersion4_0` as `API_AVAILABLE(macos(26.0))`. Older systems were not tested; to train the GPT on one, add `--matmul naive`.
 - **Python 3.9.** Tested with 3.9.13; the code avoids newer language features. Newer Pythons were not tested.
-- **Packages.** numpy (tested 2.0.2) and pyobjc-core (tested 11.1, `import objc`). The Metal bindings from `pyobjc-framework-Metal` are not needed: `_metal.py` loads Metal.framework itself. The tests need pytest. MLX is optional: the tests that use it as a reference are skipped without it (one for the MNIST network's gradients, several for the GPT, among them the check of the whole model, and two for RL, among them the check of a whole update), and the benchmark adds an MLX reference line when it can import it.
+- **Packages.** numpy (tested 2.0.2) and pyobjc-core (tested 11.1, `import objc`). The Metal bindings from `pyobjc-framework-Metal` are not needed: `_metal.py` loads Metal.framework itself. The tests need pytest. MLX is optional: the tests that use it as a reference are skipped without it (one for the MNIST network's gradients; several for the GPT, among them the check of the whole model; two for RL, among them the check of a whole update; and one for mixed precision, the check of the whole GPT under half), and the benchmark adds an MLX reference line when it can import it.
 
 ```sh
 python3 -m pip install numpy pyobjc-core pytest
@@ -69,8 +69,8 @@ Times are from the M5 Max above.
 |:--|:--|:--|:--|
 | [Write a kernel: SAXPY](#write-a-kernel-saxpy) | `python3 examples/saxpy.py` | about 0.2 s | `y = a·x + y` on a million floats, checked against numpy |
 | [Train an MNIST classifier](#train-an-mnist-classifier) | `python3 -I examples/mnist_mlp.py` | about 1 s of training | 96.12% test accuracy after one epoch |
-| [Pre-train a small GPT](#pre-train-a-small-gpt) | `python3 -I examples/tiny_gpt.py --text data/philosophy.txt` | 101.3 s of training | a validation loss of 1.2218 nats, and 500 generated characters |
-| [Reinforcement learning](#reinforcement-learning-4096-cartpole-environments) | `python3 -I examples/cartpole.py` | about a minute | a policy that balances CartPole for the full 500 steps |
+| [Pre-train a small GPT](#pre-train-a-small-gpt) | `python3 -I examples/tiny_gpt.py --text data/philosophy.txt` | 37.7 s of training | a validation loss of 1.2206 nats, and 500 generated characters |
+| [Reinforcement learning](#reinforcement-learning-4096-cartpole-environments) | `python3 -I examples/cartpole.py` | about 45 s | a policy that balances CartPole for the full 500 steps |
 | [Write kernels in CUDA C++](#write-kernels-in-cuda-c-the-dialect-shim) | `python3 examples/cuda_dialect.py` | about 0.2 s | CUDA translated into MSL line by line, run, and compared with the handwritten MSL |
 | [Draw the Mandelbrot set](#draw-the-mandelbrot-set) | `python3 -B examples/mandelbrot.py` | under a second | two 1920×1280 PNGs in `examples/out/` |
 | [A model that makes up words](#a-model-that-makes-up-words) | `python3 -B examples/words.py` | about a minute | 30 made-up words |
@@ -122,14 +122,14 @@ python3 -I examples/tiny_gpt.py --text data/philosophy.txt
 
 ### The four layers
 
-A GPU program has a part that runs on the GPU and a part that runs on the CPU and tells the GPU what to do. CUDA's stack has four layers. This repo builds its own version of each, and each layer only calls the one directly below it. The GPT and RL parts are separate files on the same four layers.
+A GPU program has a part that runs on the GPU and a part that runs on the CPU and tells the GPU what to do. CUDA's stack has four layers. This repo builds its own version of each, and each layer only calls the one directly below it. The GPT, RL and mixed-precision parts are separate files on the same four layers.
 
 | Layer | In plain words | In CUDA | In this repo |
 |:--|:--|:--|:--|
-| **1 kernel** | The function that runs on the GPU. The GPU starts thousands of copies at once; each copy is a *thread* and uses its index to pick the element it works on. | a `__global__` function in CUDA C++ | `opencuda/layer1_kernels/*.metal` (18 files), plus the CUDA dialect shim `opencuda/layer1_cuda_dialect.py` |
-| **2 runtime** | CPU-side calls that reserve GPU memory, copy data in and out, launch a kernel and wait for it. | libcudart: `cudaMalloc`, `cudaMemcpy`, `kernel<<<grid, block>>>(...)`, `cudaDeviceSynchronize` | `opencuda/layer2_runtime.py` |
-| **3 library** | Ready-made operations built from kernels, so the layers above never think about threads: matrix multiply, add, ReLU, sums, softmax cross-entropy; for the GPT also batched matrix multiply, causal softmax, LayerNorm and an AdamW step; for RL the CartPole step, action sampling, returns and a weighted cross-entropy. | cuBLAS (linear algebra), cuDNN (neural-network operators) | `opencuda/layer3_blas.py`; GPT: `opencuda/layer3_transformer.py`; RL: `opencuda/layer3_rl.py` |
-| **4 framework** | Tensors that remember how they were computed, so `loss.backward()` can find every gradient, with layers and optimizers on top. | PyTorch | `opencuda/layer4_autograd.py`, `opencuda/layer4_nn.py`; GPT: `opencuda/layer4_transformer.py`; RL: `opencuda/layer4_rl.py` |
+| **1 kernel** | The function that runs on the GPU. The GPU starts thousands of copies at once; each copy is a *thread* and uses its index to pick the element it works on. | a `__global__` function in CUDA C++ | `opencuda/layer1_kernels/*.metal` (19 files), plus the CUDA dialect shim `opencuda/layer1_cuda_dialect.py` |
+| **2 runtime** | CPU-side calls that reserve GPU memory (memory no longer in use stays in a cache for the next request), copy data in and out, launch a kernel and wait for it. | libcudart: `cudaMalloc`, `cudaMemcpy`, `kernel<<<grid, block>>>(...)`, `cudaDeviceSynchronize` | `opencuda/layer2_runtime.py` |
+| **3 library** | Ready-made operations built from kernels, so the layers above never think about threads: matrix multiply, add, ReLU, sums, softmax cross-entropy; for the GPT also batched matrix multiply, causal softmax, LayerNorm and an AdamW step; for RL the CartPole step, action sampling, returns and a weighted cross-entropy; for mixed precision a matrix multiply with half-precision inputs. | cuBLAS (linear algebra), cuDNN (neural-network operators) | `opencuda/layer3_blas.py`; GPT: `opencuda/layer3_transformer.py`; RL: `opencuda/layer3_rl.py`; mixed precision: `opencuda/layer3_half.py` |
+| **4 framework** | Tensors that remember how they were computed, so `loss.backward()` can find every gradient, with layers and optimizers on top. | PyTorch | `opencuda/layer4_autograd.py`, `opencuda/layer4_nn.py`; GPT: `opencuda/layer4_transformer.py`; RL: `opencuda/layer4_rl.py`; the matrix-multiply backend switch and mixed precision: `opencuda/layer4_half.py` |
 
 `opencuda/_metal.py` is plumbing, not a layer: it is the only file that talks to Objective-C (through pyobjc-core) to reach the Metal API.
 
@@ -143,7 +143,7 @@ Words used in the rest of this README:
 
 - Each layer calls only the one below it: 4 → 3 → 2 → 1.
 - Nothing on the compute path uses MLX, MPS (Metal Performance Shaders), Accelerate or PyTorch. numpy only loads data on the CPU and serves as the reference in tests; in the GPT example it also computes the count-table baselines and picks each generated character from the scores the GPU returns, and in the RL example it generates the random numbers that are uploaded to the GPU.
-- Everything is float32, because Apple GPUs have no 64-bit floating point. float64 input gets an error that says so.
+- Tensors, parameters and gradients are float32 throughout, because Apple GPUs have no 64-bit floating point. float64 input gets an error that says so. The one place lower precision appears is mixed precision: the two inputs of a matrix multiply are converted to half on the GPU for the multiply, and the result is still float32 (see [Training speed](#training-speed)).
 
 ## Examples
 
@@ -204,13 +204,14 @@ Scalar arguments carry their type (`np.uint32(n)`, and `a` is an `np.float32`) b
 | CUDA | Layer 2 here (`from opencuda import layer2_runtime as rt`) | Note |
 |:--|:--|:--|
 | `cudaGetDeviceProperties(&prop, 0)`, then `prop.name` | `rt.device_name()` | |
-| `cudaMalloc(&d_x, nbytes)` | `d_x = rt.malloc(nbytes)` | A Metal buffer in shared storage, visible to CPU and GPU |
+| `cudaMalloc(&d_x, nbytes)` | `d_x = rt.malloc(nbytes)` | A Metal buffer in shared storage, visible to CPU and GPU. Taken from the cache when one of the same size is there, with old data in it |
 | `cudaMemcpy(d_x, x, nbytes, cudaMemcpyHostToDevice)` | `rt.memcpy_htod(d_x, x)` | Waits for earlier kernels, then an ordinary copy |
 | `cudaMemcpy(y, d_y, nbytes, cudaMemcpyDeviceToHost)` | `rt.memcpy_dtoh(y, d_y)` | Waits for the GPU, then copies |
 | `saxpy<<<grid, block>>>(n, a, d_x, d_y)` | `saxpy.launch(grid, block, np.uint32(n), a, d_x, d_y)` | Asynchronous, like `<<<>>>`; returns a `Launch` |
 | `cudaDeviceSynchronize()` | `rt.synchronize()` | Kernel errors are reported here |
 | `cudaEventElapsedTime(&ms, start, stop)` | `launch.elapsed_ms()` | From the GPU start and end timestamps of the launch |
-| `cudaFree(d_x)` | `rt.free(d_x)` | |
+| `cudaFree(d_x)` | `rt.free(d_x)` | Really gives the memory back; it doesn't go into the cache |
+| `cudaMemPoolTrimTo` (on the memory pool of `cudaMallocAsync`) | `rt.empty_cache()` | Gives back every unused buffer in the cache; in PyTorch, `torch.cuda.empty_cache()` |
 | nvcc or NVRTC, then `cuModuleGetFunction` | `rt.load_module("saxpy.metal").kernel("saxpy")` | Compiled from source at run time |
 
 The output (in Chinese: device, sizes, largest difference from numpy, GPU time, check passed):
@@ -232,6 +233,8 @@ What differs from CUDA at the runtime layer (each point is written up in the doc
 - **Order.** CUDA runs the operations of one stream one after another. A Metal queue only promises that command buffers *start* in commit order. That a kernel sees the previous kernel's writes comes from hazard tracking on the buffers: Metal notes which command writes a buffer and makes later commands that use that buffer wait until the write is done. So results match CUDA, but the timings of independent launches can overlap.
 - **Errors.** `rt.synchronize()` reports a failed kernel and then clears the error. In CUDA, errors such as an illegal address are sticky: every later CUDA call returns the same error, and only restarting the process clears it.
 - **Floating point.** Metal compiles with fast math by default, which lets the compiler bend the IEEE 754 rules for speed. This repo switches to safe math and precise math functions, to match nvcc's defaults. That still doesn't make results bit for bit identical to what nvcc would produce, for more than one reason: the two compilers may fuse different multiply-adds into FMAs, the math functions have different error bounds (counted in ULPs, units in the last place), and the rules for denormal numbers (the tiny values closest to zero) and for rounding differ; the Metal Shading Language Specification, for one, allows denormals to be flushed to zero. The CUDA dialect shim lists these under "known non-guarantees" in its docstring.
+- **A caching allocator.** `cudaMalloc` itself doesn't cache; PyTorch's caching allocator lives in the framework. Here it is in layer 2, because only the destructor of a `DeviceBuffer` knows for certain that nobody uses it any more: when the last Python reference to a `DeviceBuffer` goes away, its Metal buffer goes into the cache, and the next `malloc` of the same number of bytes takes it from there. An explicit `free()` really gives the memory back. `empty_cache()` gives back everything in the cache, like `torch.cuda.empty_cache()`; the closest thing in the CUDA runtime is calling `cudaMemPoolTrimTo` on the memory pool of `cudaMallocAsync`. `memory_allocated()` includes the cache, so it corresponds to `torch.cuda.memory_reserved()`. Why cache at all: the output of every operation is a freshly `malloc`ed buffer, and a kernel writes into newly allocated memory at only about 50 GB/s (for a 100 MB buffer, 2.3 ms when new, 0.35 ms when reused); without the cache, training the GPT with half precision was only 7–10% faster than with float32 `mpp` on the largest configuration, and slower than it on the smaller ones.
+- **Reused memory holds old data, and may still be in use.** `cudaMalloc` doesn't clear memory either (its documentation: "The memory is not cleared"), so every kernel writes its whole output and never counts on it starting at 0. A reused buffer may still be read or written by kernels in the queue. On the GPU, hazard tracking orders the new reads and writes after them, so results are right; on the host, `view()` calls `synchronize()` before handing out a view, and a buffer that has handed out a view never goes into the cache. The cost is that kernels that could have overlapped on the GPU now run one after another. That is why a single buffer over 256 MB isn't cached (otherwise CartPole is 13% slower), and training the GPT with the `naive` matrix multiply is still 5% to 9% slower. The cache holds at most a quarter of the GPU's recommended working set (7.0 GiB on the test machine). It doesn't evict sizes that go unused, and a failed allocation doesn't empty the cache and try again.
 
 ### Train an MNIST classifier
 
@@ -243,11 +246,11 @@ python3 -I examples/mnist_mlp.py
 
 ```text
 训练样本 60000,测试样本 10000,batch 64,lr 0.1,epochs 1
-epoch 1:平均 loss 0.2636,训练 1.0 秒(60363 样本/秒)
+epoch 1:平均 loss 0.2636,训练 0.8 秒(78360 样本/秒)
 测试集准确率:96.12%(9612 / 10000)
 ```
 
-In English: 60,000 training and 10,000 test images, batch 64, learning rate 0.1, one epoch; mean loss 0.2636, 1.0 s of training (about 60,000 images per second); test accuracy 96.12% (9,612 of 10,000).
+In English: 60,000 training and 10,000 test images, batch 64, learning rate 0.1, one epoch; mean loss 0.2636, 0.8 s of training (about 78,000 images per second); test accuracy 96.12% (9,612 of 10,000).
 
 - **Result.** On the M5 Max one epoch (one pass over the training set) trains in about 1 second and reaches 96.12% on the test set. The seconds vary a little from run to run.
 - **Input normalization.** The inputs are normalized exactly as in [PyTorch's official MNIST example](https://github.com/pytorch/examples/blob/main/mnist/main.py), `Normalize((0.1307,), (0.3081,))`: subtract the mean pixel value of the training set and divide by its standard deviation. With only the division by 255, the same run gives 92.86%. To be clear about the order: the normalization was added after seeing 92.86%.
@@ -285,7 +288,7 @@ Where this differs from PyTorch on purpose (each one is written next to the code
 
 ### Pre-train a small GPT
 
-A character-level GPT learns to continue English text one character at a time. GPT here means the decoder-only transformer of GPT-2, made much smaller: the model reads a stretch of text and, at every position, scores each possible next character. As with the MNIST classifier, the forward pass, the backward pass and the parameter updates all run on the GPU, through the same four layers. This section covers the operations a transformer needs beyond the MNIST network, how attention breaks down into a few ordinary kernels, and what AdamW does on the GPU.
+A character-level GPT learns to continue English text one character at a time. GPT here means the decoder-only transformer of GPT-2, made much smaller: the model reads a stretch of text and, at every position, scores each possible next character. As with the MNIST classifier, the forward pass, the backward pass and the parameter updates all run on the GPU, through the same four layers. This section covers the operations a transformer needs beyond the MNIST network, how attention breaks down into a few ordinary kernels, what AdamW does on the GPU, and what makes training fast.
 
 ```sh
 python3 -I examples/tiny_gpt.py --text data/philosophy.txt
@@ -336,7 +339,8 @@ return self.head(self.ln_f(x))
 
 Each block is pre-LN, as in GPT-2: `x = x + attention(LN1(x))`, then `x = x + MLP(LN2(x))`, where the MLP is Linear(C, 4C) → ReLU → Linear(4C, C).
 
-- **Options.** `--text`, `--steps` (default 3000), `--lr` (peak, default 3e-3), `--batch`, `--context`, `--width`, `--heads`, `--layers`, `--eval-every` (default 500), `--chars` (how many characters to generate at the end, default 500), `--temperature` (default 0.8), `--seed` (the sampling seed for generation, default 3), `--prompt` (the text to continue from; a single newline if omitted), `--save` (where the weights go after training, default `examples/out/tiny_gpt.npz`; an empty string turns saving off), `--load` (skip training and generate from saved weights).
+- **Options.** `--text`, `--steps` (default 3000), `--lr` (peak, default 3e-3), `--batch`, `--context`, `--width`, `--heads`, `--layers`, `--eval-every` (default 500), `--chars` (how many characters to generate at the end, default 500), `--temperature` (default 0.8), `--seed` (the sampling seed for generation, default 3), `--prompt` (the text to continue from; a single newline if omitted), `--save` (where the weights go after training, default `examples/out/tiny_gpt.npz`; an empty string turns saving off), `--load` (skip training and generate from saved weights), `--matmul` (the matrix-multiply backend for training, default `half`, see [Training speed](#training-speed); the backends of the matrix-multiply benchmark are also accepted, such as `naive` and `mpp`, which stay float32 throughout; `half` and `mpp` need macOS 26 or later).
+- **`--matmul` is for training only.** It covers training and the evaluations during training; the generation at the end always uses `naive`. Generation computes one sequence at a time, so its time goes into the number of kernel launches, and the extra conversions make half slower: 2,000 characters take 6.7 seconds with half and 4.5 with `naive`. Because generation ignores `--matmul`, the text generated from loaded weights matches what the training run generated, byte for byte, whichever backend trained them.
 - **Validation split.** The first 90% of the text is for training, the last 10% for validation, cut as one piece, not shuffled.
 
 #### Attention as ordinary kernels
@@ -360,12 +364,12 @@ Activations are kept as 2-D arrays `[B·T × C]`: B sequences of T positions, C 
 
 #### What the GPT parts add
 
-Seven kernels in three files, one file in layer 3 and one in layer 4; these five files come to 726 lines. Everything else is shared with the MNIST network: `Linear`'s matrix multiply and bias, the residual `add`, ReLU, cross-entropy, and `column_sum` for LayerNorm's backward pass. The CUDA and PyTorch counterparts below are copied from the kernel headers and the docstrings, which were checked against the official documentation.
+Seven kernels in three files, one file in layer 3 and one in layer 4; these five files come to 731 lines. Everything else is shared with the MNIST network: `Linear`'s matrix multiply and bias, the residual `add`, ReLU, cross-entropy, and `column_sum` for LayerNorm's backward pass. The CUDA and PyTorch counterparts below are copied from the kernel headers and the docstrings, which were checked against the official documentation.
 
 | Kernel (file) | What it does | Counterpart |
 |:--|:--|:--|
 | `permute0213` (`attention.metal`) | Swaps the middle two of four axes: `[n0][n1][n2][n3]` → `[n0][n2][n1][n3]`. Splits and merges heads; its backward pass is the same swap the other way. | PyTorch: `x.permute(0, 2, 1, 3).contiguous()`. No cuBLAS function. Closest in cuDNN: `cudnnTransformTensor`, with the input's strides written in the swapped order; it is deprecated as of cuDNN 9.0. |
-| `bmm` (`attention.metal`) | A batch of matrix multiplies, `C[g] = op(A[g])·op(B[g])`; the grid's z coordinate picks the group g. Transposes by changing strides. | `cublasSgemmStridedBatched`; PyTorch: `torch.bmm` |
+| `bmm` (`attention.metal`) | A batch of matrix multiplies, `C[g] = op(A[g])·op(B[g])`; the grid's z coordinate picks the group g. Transposes by changing strides. This is the float32 path; with mixed precision, layer 4's `bmm` goes to `half.metal` instead. | `cublasSgemmStridedBatched`; PyTorch: `torch.bmm` |
 | `causal_softmax_forward`, `causal_softmax_backward` (`attention.metal`) | Softmax of scale·x along each row, where row r sees only its first r % T + 1 entries and the rest are 0. The backward pass uses the forward pass's output instead of recomputing it. | No single cuDNN call for the forward pass: `cudnnSoftmaxForward` has no mask, and its alpha scales the output, not the input. The backward pass corresponds to `cudnnSoftmaxBackward` with alpha = scale and beta = 0. PyTorch: `(x * scale).masked_fill(mask, float("-inf")).softmax(-1)`. |
 | `layernorm_forward`, `layernorm_backward` (`layernorm.metal`) | LayerNorm of each row with ε = 1e-5. The forward pass saves each row's mean and 1/√(variance + ε) for the backward pass, which writes dy·x̂ per element and leaves the sums for γ and β to `column_sum`. | PyTorch: `torch.native_layer_norm`, which also returns (y, mean, rstd), and the aten operator `native_layer_norm_backward`. No cuBLAS counterpart. The legacy cuDNN API's `cudnnNormalizationForwardTraining` has only per-activation and per-channel modes, so no direct counterpart there either. |
 | `adamw` (`adamw.metal`) | One AdamW step, in place, one thread per element of a parameter. | The `step()` of `torch.optim.AdamW`. cuBLAS and cuDNN have no optimizers. |
@@ -398,54 +402,101 @@ Layer 3, `layer3_transformer.py`, has one function per kernel above (`permute021
 
 Measured on the M5 Max (macOS 27.2.1) with `data/philosophy.txt`. Losses are in nats, and lower is better.
 
-**Default settings** (the command above). The 3,000 training steps took 101.3 seconds, not counting the evaluations in between: 29.6 steps, or about 121,000 characters, per second. On the whole validation set, the same characters for every row:
+**Default settings** (the command above, training with the default `--matmul half`). The 3,000 training steps took 37.7 seconds, not counting the evaluations in between: 79.7 steps, or about 326,000 characters, per second. The whole command, with the evaluations and the generation, takes about 40 seconds. On the whole validation set, the same characters for every row:
 
 | Model | Validation loss |
 |:--|--:|
 | Uniform guess among 81 characters | 4.3944 |
 | Count table of the previous 1 character | 2.3496 |
 | Count table of the previous 3 characters | 1.5704 |
-| GPT, default settings | 1.2218 |
+| GPT, default settings | 1.2206 |
 
 A count table is the simplest model that learns from data: for each context of 1 or 3 characters, it counts how often each character followed that context in the training text. Every count starts at 1, so no character gets probability 0. The GPT looks up to 64 characters back.
 
-During training the script prints the validation loss on a fixed 32,768-character slice of the validation set every 500 steps. Because it is a slice, the last value is not the 1.2218 above:
+During training the script prints the validation loss on a fixed 32,768-character slice of the validation set every 500 steps. Because it is a slice, the last value is not the 1.2206 above:
 
 | Step | 500 | 1,000 | 1,500 | 2,000 | 2,500 | 3,000 |
 |:--|--:|--:|--:|--:|--:|--:|
-| Validation loss on the slice | 1.5426 | 1.3884 | 1.3165 | 1.2836 | 1.2546 | 1.2390 |
+| Validation loss on the slice | 1.5448 | 1.3854 | 1.3183 | 1.2783 | 1.2522 | 1.2357 |
 
 The start of the generated text, at temperature 0.8 (the scores are divided by 0.8 before the softmax, which makes likely characters a little more likely), unedited:
 
 ```text
-Ath. I think that obvious things, then, some things common exple, as such
-a far as we must men in accordance with all things in the case of
-them and practitics of what the greatest more individual the amount
-of the things of the form of being possession, and what is the things were
-are inflicted or choice and look the mind of the raise of learning what
-is assentical things and attacking what sort of the laws and proceed
-by position of the process of the act and again homicide themselves
+Ath. I said, that if he is also the state, but the rest of friends which are
+difference, in the essence of some hands to the man is a mean in
+an accordances of them, and the intermediate relations of the right
+to be good for the form of all strain, in respects in the motion
+gopt of any other things arides and is this always occupate cases in
+his ground in any one only that a sacrifice. Further, if the excess
+are only able to declare; but some has no reformed to act if they are
 ```
 
 "Ath." is how the *Laws* marks a speech by the Athenian Stranger.
 
-**Larger settings**, `--steps 6000 --context 128 --width 192 --heads 6 --layers 4`: 1,835,601 parameters, 846.8 seconds of training (7.1 steps per second), validation loss 1.1311 on the whole validation set. Its windows are 128 characters long, so its validation set leaves out the last 64 of the characters the count tables above were scored on. It starts to overfit after about 4,000 steps: on the fixed validation slice the loss was 1.1863 at step 4,000 and rose to 1.2065 by step 6,000, while the training loss kept falling. The script doesn't keep the best weights seen along the way. A passage it generated, unedited:
+Running the same command twice gives byte-identical output apart from the reported timings. With float32 backends instead, also 3,000 steps: `--matmul mpp` trains in 34.4 seconds to a loss of 1.2202, and `--matmul naive` in 88.7 seconds to 1.2202. At this smallest size `mpp` is a little faster than half; [Training speed](#training-speed) explains why.
+
+**Larger settings**, `--steps 6000 --context 128 --width 192 --heads 6 --layers 4`: 1,835,601 parameters, 113.3 seconds of training (53.0 steps per second), validation loss 1.1292 on the whole validation set; the same command with `--matmul mpp` takes 208.7 seconds and reaches 1.1298. Its windows are 128 characters long, so its validation set leaves out the last 64 of the characters the count tables above were scored on. It starts to overfit after about 4,000 steps: on the fixed validation slice the loss was 1.1844 at step 4,000 and rose to 1.2062 by step 6,000, while the training loss kept falling. The script doesn't keep the best weights seen along the way. A passage it generated, unedited:
 
 ```text
-To be sure.
-And if so we receive, next, too, to show in respect of the pains and
-choral songs, will be perfect that there are other questions also are
-many.
+By all means.
+Very good.
+In the second place, as of our injustice as to the enquiry?
 
-(1) We suppose that he cured that when a thing potentially a substance
-or a sense is a very substance, and falsity and that which is posterior
-to its work of an element in a sense essence is a formula in number,
-i.e. in this sense cannot be a substance which examine the Forms, because
-it is both a principle; for the material of a certain kind about the
-substance.
+True.
+Then the quality which is true.
+And so the people is a good legs of lawless than the instruct of power,
+and seek to the wardens of the first kind of knowledge, and destroy
+them to go and an adunator.
+
+Why, you want another, you remember, I said, that in the water point
+of evil; there are the stronger or the law connected of the bad, let
+him be imagined that the guardians of the law. And if he who does
 ```
 
 To be clear about what this is: a small character-level model. It has learned spelling, sentence shapes and the style of the translations, not meaning. What it writes is plausible-looking nonsense.
+
+#### Training speed
+
+On 2026-12-03, with everything in float32 and the level-1 `naive` matrix multiply, the default command trained in 101.3 seconds (validation loss 1.2218); it now takes 37.7 seconds (1.2206). The larger settings went from 846.8 seconds (1.1311) to 113.3 seconds (1.1292). Three changes did it: `column_sum` now sums in segments, matrix multiplies use mixed precision, and layer 2 has a caching allocator.
+
+The table below is training speed measured separately (the script that measured it is not in the repo): batch 64, random data, steps per second. "Before" is `naive` with the old `column_sum`; the last three columns are the current code with only the matrix-multiply backend changed.
+
+| Settings | Parameters | Before | `naive` | `mpp` | `half` |
+|:--|--:|--:|--:|--:|--:|
+| context 64, width 128, 4 heads, 3 layers (default) | 624,081 | 28.4 | 33.8 | 88.3 | 82.4 |
+| context 128, width 192, 6 heads, 4 layers | 1,835,601 | 7.0 | 7.71 | 28.7 | 53.5 |
+| context 256, width 384, 6 heads, 6 layers | 10,808,145 | about 0.8 | 0.74 | 3.67 | 9.42 |
+
+**`column_sum` in segments.** The gradients of LayerNorm's γ and β and of every bias add up all the rows, column by column: in the GPT there are B·T rows, 4,096 to 16,384; in RL, 2,048,000. It used to be one thread walking down each whole column, so only as many threads as there are columns had work, and this kernel took 32% to 46% of the GPU time in GPT training. Now each column is cut into segments of 256 rows, one thread adds up one segment and writes a partial sum, and further rounds add those up until one segment is left, the way `sum_all` works (`bias.metal`, `layer3_blas.column_sum`). With 256 rows or fewer the result is bit for bit the same as before, so the MNIST and word-model numbers haven't changed; with more rows the order of the additions is different, and the GPT and RL numbers differ from before in the last digit or two.
+
+**Mixed precision.** With `--matmul half`, every matrix multiply in layer 4 (`matmul` for `Linear` and the token embedding, `bmm` for attention, and their backward passes) converts its two inputs to half precision (16-bit floating point), multiplies them with Metal 4's `matmul2d`, accumulates in float and outputs float32. LayerNorm, softmax, additions, cross-entropy and AdamW, as well as the parameters and gradients, all stay float32. The kernel is in `half.metal`: the same `matmul2d` as level 7 of the matrix-multiply benchmark, with the same safe configuration, plus transpose flags and batching. The switch is `layer4_half.set_matmul(name)`; the library default is still `naive`, and only the GPT example turns `half` on for training by default. Three things about how it is wired:
+
+- **Convert once, use many times.** An activation computed in the graph is converted to half once, and the copy is kept on the Tensor: the same copy feeds the q, k and v `Linear` layers and serves both the forward and the backward pass. The gradient coming into the backward pass is also converted once and shared by dA and dB. Parameters and input data are converted each time they are used, because the optimizer changes parameters in place and a stored copy would go stale.
+- **No explicit transposes in the backward pass.** dA = dC·Bᵀ and dB = Aᵀ·dC read the same half copy through `matmul2d`'s transpose flags; the float32 path first makes a transposed copy with `transpose`. Attention's `bmm` goes through `matmul2d` too, with one launch per batch.
+- **Gradient scaling.** The loss is the mean over B·T positions, so its gradient carries a factor of 1/(B·T), and the gradients in the backward pass are all small. The smallest normal half value is 6.1e-5; below it are the denormals, which keep fewer and fewer significant digits. Without scaling, every gradient converted to half lands among the denormals: at B·T = 16,384, up to 99.8% of the nonzero elements of a gradient block become 0, and the parameter gradients are off by up to 0.92 relative. So the backward pass starts from a loss gradient of 2¹⁴, and the parameters divide it back out when they receive their `.grad`.
+
+The counterparts in PyTorch and CUDA, from the docstrings of `layer4_half.py` and `layer3_half.py`:
+
+| This repo | Counterpart | Difference |
+|:--|:--|:--|
+| `layer4_half.set_matmul("half")` | `torch.set_float32_matmul_precision("medium")` | The closest one: both are global switches, inputs and outputs stay float32, and the inside uses lower precision. PyTorch uses bfloat16, this repo half. |
+| the same | `torch.autocast("cuda", dtype=torch.float16)` | Also runs matmul, bmm and linear in float16, but those operations output float16; here the output is float32. autocast caches the conversion of the weights; here it is the other way round: activations are cached and parameters converted each time. |
+| `layer3_half.matmul` | `cublasGemmStridedBatchedEx` with `CUDA_R_16F` for A and B, `CUDA_R_32F` for C and `CUBLAS_COMPUTE_32F` | Both compute a whole batch in one host call: half inputs, float accumulation, float32 output. |
+| the backward pass starts at 2¹⁴, and parameter gradients are divided back | `torch.amp.GradScaler` | Without the dynamic part: no check for inf or NaN in the gradients, no skipped steps, no change of the scale. |
+
+**Neural Accelerators: inferred, not observed.** Timed on their own, the `matmul2d` kernels with half inputs run at 35 to 50 TFLOP/s, against about 12 with float inputs. As in the [matrix-multiply section](#where-the-apple-gpu-behaves-differently-from-nvidia), that M5's Neural Accelerators are used can only be inferred from the throughput; no system interface reports accelerator use.
+
+**The caching allocator.** The output of every operation is a freshly `malloc`ed buffer, and writing into newly allocated memory is slow; without the cache, training with half was only 7–10% faster than with float32 `mpp` on the largest configuration in the table, and slower than it on the other two. Now buffers no longer in use stay in a cache in layer 2, and the next request for the same size takes one from there. How it works, how it compares with CUDA and PyTorch, and what it costs are at the end of [the SAXPY section](#write-a-kernel-saxpy), under what differs from CUDA at the runtime layer.
+
+**Compared with nanoGPT.** nanoGPT's README says its shakespeare-char configuration (6 layers, 6 heads, width 384, context 256, batch 64, about 10.65 million parameters) trains 5,000 steps in about 3 minutes on one A100, about 28 steps per second, using PyTorch 2's compilation and bf16. That is its own published figure, not something measured here. The third row of the table is about the same size (10.81 million parameters; no dropout, no weight sharing between the output layer and the embedding, a vocabulary of 81), and runs at 9.4 steps per second, about a third of that; before these changes it was about 0.8. The data, the vocabulary and the details of the structure differ, so read it only as an order of magnitude.
+
+Costs and limits:
+
+- **At the smallest size, half is slower than `mpp`.** Its time goes into the number of kernel launches: about 440 per step with half (the conversions to half, plus one launch per parameter to divide out the gradient scale), about 330 with `mpp`. The larger the model, the further half pulls ahead: in the second and third rows of the table it is 1.9 and 2.6 times as fast as `mpp`.
+- **The cache slows `naive` down.** Training the GPT with the `naive` matrix multiply is 5% to 9% slower with the cache than without: a reused buffer may still be in use by kernels in the queue, new reads and writes wait behind them, and kernels that could have overlapped run one after another.
+- **Generation doesn't use half.** It is slower for one sequence at a time; see the `--matmul` item above.
+- **No overflow check.** The scale is fixed. A gradient that leaves half's range after the multiplication by 2¹⁴ becomes inf, and nothing checks for that or skips the step; the "loss is finite" check in `tiny_gpt.py` only reports it one step later.
+- **Measured only in this range.** The error of the gradient scaling was measured only on GPTs with B·T between 4,096 and 16,384. MNIST and RL have not been run with half.
 
 #### How the GPT was checked
 
@@ -457,15 +508,24 @@ To be clear about what this is: a small character-level model. It has learned sp
 - AdamW over several steps against numpy; overfitting one small batch; a check that no position sees later ones and that the sequences in a batch don't affect each other; a short training run that must not leak GPU memory.
 - Saving the weights and loading them back: the parameters, the logits and one more training step are bit-identical, and files that don't fit the model are rejected.
 
+Mixed precision is tested in `tests/test_half.py`, the caching allocator in `tests/test_runtime.py`:
+
+- The half matrix-multiply kernels: all four transpose combinations, batches, sizes that don't divide by 64 and K from 1 to 5,000, against a float64 reference whose inputs are first rounded to half, with γ_K, the rounding-error bound of a K-term float sum, as the tolerance; output buffers carry a sentinel tail.
+- The loss and the gradient of every parameter of the whole GPT under half, against a float64 MLX reference rounded to half at the same places. This is a consistency check, not a strict rounding-error bound.
+- The caching allocator: buffers coming out of the cache are filled with 0xFF before they are handed out, and the results of MNIST, the GPT (`naive` and half) and RL must be bit for bit the same as with the cache off. A kernel that leaves part of its output unwritten can't hide that way.
+
 Beyond the tests:
 
 - An independent review injected 55 bugs into the code. The tests caught 54; the one they missed doesn't change any result.
-- On the same machine, running the same command twice gives bit for bit the same losses and the same generated text.
+- After the segmented sums, mixed precision and the caching allocator were added, another independent review injected 17 bugs into a copy, and the tests caught 15. The two they missed (`column_sum` doing only two rounds, and the default gradient scale set to 1) each got a test afterwards. That review also found that writing through a host view into a buffer just taken from the cache could change data that a queued kernel was about to read; this was fixed (`view()` synchronizes first) and is tested.
+- On the same machine, running the same command twice gives bit for bit the same losses and the same generated text (with the default half too).
 - The CUDA in the three GPT kernel headers goes through the dialect shim's check like all the others, and like them it has never been compiled by nvcc.
 
 #### GPT limits
 
-- **One thread per row.** `causal_softmax` and the LayerNorm kernels give a whole row to one thread, and `bmm` works like level 1 (`naive`) of the matrix-multiply benchmark. That is enough for T = 64 and C = 128; with rows thousands long, a row should get a whole block and be reduced inside it.
+- **One thread per row.** `causal_softmax` and the LayerNorm kernels give a whole row to one thread; on the float32 path `bmm` works like level 1 (`naive`) of the matrix-multiply benchmark, while in half mode `bmm` goes through `matmul2d`. That is enough for T = 64 and C = 128; with rows thousands long, a row should get a whole block and be reduced inside it.
+- **The limits of mixed precision.** The gradient scale is fixed and overflow isn't checked; the error was measured only for B·T from 4,096 to 16,384; MNIST and RL have not been run with half. At the smallest size it is slower than float32 `mpp`. See [Training speed](#training-speed).
+- **The caching allocator has a cost.** Training with the `naive` matrix multiply is 5% to 9% slower; the cache doesn't evict sizes that go unused and relies only on its total limit.
 - **Generation recomputes everything.** Each new character runs the model again over the latest characters, as many as the context holds; there is no cache of earlier keys and values.
 - **One machine, one text.** All the GPT numbers come from the M5 Max above and `data/philosophy.txt`.
 - **Only the final weights are saved.** The file written after training holds the weights from the last step, not the best ones along the way, so the larger run's saved weights do worse on the validation slice than the model did around step 4,000.
@@ -510,18 +570,18 @@ Seed 0, M5 Max. Average episode length in each update's batch:
 
 | Update | 1 | 10 | 20 | 30 | 40 | 60 |
 |:--|--:|--:|--:|--:|--:|--:|
-| Average steps per episode | 21.6 | 76.7 | 258.1 | 476.0 | 497.3 | 499.9 |
+| Average steps per episode | 21.6 | 76.7 | 258.1 | 476.2 | 497.3 | 499.9 |
 
-- **Learning.** Update 30 is the first above 475. Over the 60 updates the environments actually took 84,587,423 steps; the steps after an episode had ended don't count. With seeds 1 and 2 the average first passes 475 at updates 39 and 36. The same seed gives bit for bit the same run.
+- **Learning.** Update 30 is the first above 475. Over the 60 updates the environments actually took 84,585,639 steps; the steps after an episode had ended don't count. With seeds 1 and 2 the average first passes 475 at updates 39 and 36. The same seed gives bit for bit the same run.
 - **Evaluation.** After training, 4,096 fresh environments, no more updates. *Greedy* takes the action with the larger logit; *sampled* draws actions the way training does.
 
 | Seed | Greedy actions | Sampled actions |
 |:--|:--|:--|
-| 0 | 500.00 steps on average; 4,096 of 4,096 episodes reach 500 | 499.99 on average; 4,094 of 4,096 reach 500 |
+| 0 | 500.00 steps on average; 4,096 of 4,096 episodes reach 500 | 499.97 on average; 4,095 of 4,096 reach 500 |
 | 1 | 499.95 on average; 4,093 of 4,096 reach 500 | 500.00 on average; 4,095 of 4,096 reach 500 |
-| 2 | 4,096 of 4,096 reach 500 | 4,096 of 4,096 reach 500 |
+| 2 | 499.95 on average; 4,084 of 4,096 reach 500 | 4,096 of 4,096 reach 500 |
 
-- **Time.** The 60 updates take about a minute: 53 seconds in the independent review, 62 to 77 seconds in three later runs, two of which started with something else using about 11% of the GPU; the cause of the difference was not tracked down. In the 53-second run, update 30 came at 26.6 seconds. Within one update the backward pass takes about 80% of the time: 0.11 s for the rollout, 0.04 s to build the loss, 0.74 s for the backward pass.
+- **Time.** The 60 updates take about 45 seconds: 45.0 to 45.1 seconds in three runs with seed 0, and 44.8 and 45.0 seconds with seeds 1 and 2. With seed 0, update 30 comes at 22.5 seconds. It got faster because `column_sum` now sums in segments (see [Training speed](#training-speed)): in the backward pass it adds up 2,048,000 rows. Before that change one update was timed in parts: 0.11 s for the rollout, 0.04 s to build the loss, 0.74 s for the backward pass; it has not been broken down again since.
 - **Throughput, read with care.** One evaluation rollout, 2,048,000 environment steps, takes about 0.1 s. That speed is limited mostly by the cost of launching kernels (about 3,500 per rollout), so it says little about how fast the GPU can simulate.
 
 #### What the RL parts add
@@ -642,7 +702,7 @@ translate("__global__ void scale(float* y)\n{\n    y[threadIdx.x] *= 0.1;\n}")
 
 - several sizes that don't divide evenly by the block size, and a 96-thread block for the one-dimensional kernels;
 - the `<<<grid, block>>>` line of each snippet is checked separately;
-- two files are skipped on purpose: `matmul_simdgroup.metal` (its CUDA is a `wmma` sketch with half inputs, not equivalent to the float kernel) and `matmul_mpp.metal` (a cuBLASDx sketch, not a whole kernel).
+- three files are skipped on purpose: `matmul_simdgroup.metal` (its CUDA is a `wmma` sketch with half inputs, not equivalent to the float kernel), `matmul_mpp.metal` (a cuBLASDx sketch, not a whole kernel) and `half.metal` (`matmul2d` has no CUDA kernel form; its host-side counterpart, `cublasGemmStridedBatchedEx`, is written out in the docstring of `layer3_half.matmul`).
 
 The CUDA in those headers has **never been compiled by nvcc** and never run on an NVIDIA GPU. The tests show that the CUDA and the MSL compute the same thing when both go through the Metal compiler, nothing more. The CUDA counterpart of `compile_cuda()` is NVRTC, NVIDIA's library for compiling CUDA source at run time; here the compiler is Metal's.
 
@@ -666,7 +726,7 @@ python3 -B examples/words.py
 
 The same matrix multiply, written eight ways, goes from 1,107 GFLOP/s (level 1) to 32,581 (level 7) at N = 2048 on the M5 Max. Each level adds one idea to the one before, and the notes at the end say which pieces of CUDA experience carried over to the Apple GPU and which didn't.
 
-**GFLOP/s** is billions of floating-point operations per second. Multiplying two N×N matrices takes N³ multiply-adds, and a multiply-add counts as two operations, so GFLOP/s = 2·N³ ÷ time. Levels 0 to 4 follow the order of siboehm's worklog [*How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance*](https://siboehm.com/articles/22/CUDA-MMM) (its kernels 1 to 5); levels 5 to 7 use Apple's own matrix functions and library, which the worklog doesn't cover. Each level's explanation and equivalent CUDA are at the top of its `opencuda/layer1_kernels/matmul_*.metal` file, and the levels are registered in `MATMUL_BACKENDS` in `opencuda/layer3_blas.py`. Training still uses level 1.
+**GFLOP/s** is billions of floating-point operations per second. Multiplying two N×N matrices takes N³ multiply-adds, and a multiply-add counts as two operations, so GFLOP/s = 2·N³ ÷ time. Levels 0 to 4 follow the order of siboehm's worklog [*How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance*](https://siboehm.com/articles/22/CUDA-MMM) (its kernels 1 to 5); levels 5 to 7 use Apple's own matrix functions and library, which the worklog doesn't cover. Each level's explanation and equivalent CUDA are at the top of its `opencuda/layer1_kernels/matmul_*.metal` file, and the levels are registered in `MATMUL_BACKENDS` in `opencuda/layer3_blas.py`. The MNIST, word-model and RL examples train with level 1; the GPT example trains with mixed precision by default, whose `half.metal` is the same `matmul2d` as level 7 plus transpose flags and batching (see [Training speed](#training-speed)).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/ladder-dark.svg">
@@ -802,14 +862,15 @@ Levels 2 to 4 carried over from the CUDA world in the same order, and from N = 5
 
 Read these before quoting any number from this repo.
 
-- **Neural Accelerators are inferred, never observed.** That `mpp_half` uses M5's Neural Accelerators is inferred only from its throughput against a half-FMA microbenchmark that is not in the repo. On the test machine `MTLDevice.counterSets` offers only timestamps, and no system interface reports accelerator use. Treat it as a guess backed by one measurement.
+- **Neural Accelerators are inferred, never observed.** That `mpp_half` uses M5's Neural Accelerators is inferred only from its throughput against a half-FMA microbenchmark that is not in the repo. The `half.metal` that GPT training uses by default is the same `matmul2d`, so the same goes for it. On the test machine `MTLDevice.counterSets` offers only timestamps, and no system interface reports accelerator use. Treat it as a guess backed by one measurement.
+- **The GPT training-speed table was measured separately.** The steps-per-second table under [Training speed](#training-speed) uses random data, and the script that measured it is not in the repo; the comparison with nanoGPT uses the figure from its README, and the data, vocabulary and structure differ.
 - **`matmul2d` can silently compute wrong results.** [aditvenk/mpp-bad-examples](https://github.com/aditvenk/mpp-bad-examples) reports that tiles with a side of 256 or 512 give wrong results, or NaN, at some SIMD-group counts, with no error. That was reproduced on the test machine (an M5 Max) with the report's method. This repo only uses a 64×64 tile with 4 SIMD-groups, inside the range the report found correct (both sides ≤ 128), and it ran more than 5,000 times during review without an error. The report did not test this exact style of call, though.
 - **All numbers come from one machine.** An M5 Max with macOS 27.2.1, Python 3.9.13, numpy 2.0.2, pyobjc-core 11.1 and MLX 0.29.3. Other chips and systems were not tested. GPU clocks change with temperature and load, and Metal doesn't let an app lock them.
 - **Small sizes measure overhead.** At N = 256 submitting a call from Python takes longer than the GPU work, so the numbers are dominated by submission overhead and say little about the kernels.
 - **The CUDA side never ran on NVIDIA hardware.** None of the CUDA in this repo was compiled by nvcc or run on an NVIDIA GPU. The `wmma` and cuBLASDx sketches were not compiled at all.
 - **RL: one environment, one algorithm.** Only CartPole and REINFORCE: no other environments, no critic, no PPO.
 - **RL: float32 physics.** Gymnasium computes CartPole in float64; here it is float32, so trajectories slowly drift apart from Gymnasium's. How much that changes the statistics was not measured, and the physics was checked against Gymnasium's source, not against its output.
-- **RL: memory and speed.** The loss is computed over all 4,096 × 500 rows, including the steps after an episode ended, which takes about 1.6 GB of GPU memory. The backward pass is the bottleneck, about 80% of each update. The kernels index with 32-bit integers, so 4 × environments × steps must stay below 2³², which the code doesn't check.
+- **RL: memory and speed.** The loss is computed over all 4,096 × 500 rows, including the steps after an episode ended, which takes about 1.6 GB of GPU memory. Before `column_sum` was changed to sum in segments, the backward pass was the bottleneck, about 80% of each update; it has not been broken down again since. The kernels index with 32-bit integers, so 4 × environments × steps must stay below 2³², which the code doesn't check.
 - **RL: a zero gradient still moves the weights.** When every episode in a batch runs the full 500 steps, the gradient is exactly 0, but AdamW still takes a small step from its momentum, as PyTorch's Adam does.
 - **RL: the rollout speed is launch-bound.** About 0.1 s for 2,048,000 environment steps is limited by launching about 3,500 kernels per rollout, so it is not a measure of how fast the GPU can simulate.
 
@@ -817,15 +878,17 @@ Read these before quoting any number from this repo.
 
 | Path | What it is |
 |:--|:--|
-| `opencuda/layer1_kernels/*.metal` | Layer 1: 18 kernel files (`attention.metal`, `layernorm.metal` and `adamw.metal` for the GPT; `cartpole.metal` and `reinforce.metal` for RL). Each header has the idea, the equivalent CUDA and the pitfalls. |
+| `opencuda/layer1_kernels/*.metal` | Layer 1: 19 kernel files (`attention.metal`, `layernorm.metal` and `adamw.metal` for the GPT; `cartpole.metal` and `reinforce.metal` for RL; `half.metal` for mixed precision). Each header has the idea, the equivalent CUDA and the pitfalls. |
 | `opencuda/layer1_kernels/README.md` | Cheat sheet: CUDA built-ins, address spaces and barriers next to their MSL names, with sources |
 | `opencuda/layer1_cuda_dialect.py` | Layer 1: the CUDA dialect shim |
-| `opencuda/layer2_runtime.py` | Layer 2: runtime |
+| `opencuda/layer2_runtime.py` | Layer 2: runtime, including the caching allocator and `empty_cache` |
 | `opencuda/layer3_blas.py` | Layer 3: library, including `MATMUL_BACKENDS` |
 | `opencuda/layer3_transformer.py`, `opencuda/layer3_rl.py` | Layer 3: the library functions of the GPT and RL parts |
+| `opencuda/layer3_half.py` | Layer 3: the library functions of mixed precision, float32-to-half conversion and a batched matrix multiply with half inputs |
 | `opencuda/layer4_autograd.py`, `opencuda/layer4_nn.py` | Layer 4: `Tensor` and autograd; `Linear`, `MLP`, `SGD` |
 | `opencuda/layer4_transformer.py` | Layer 4: the GPT's operations, `LayerNorm`, `Block`, `GPT`, `AdamW` |
 | `opencuda/layer4_rl.py` | Layer 4: `weighted_cross_entropy`, `rollout`, `reinforce_loss` |
+| `opencuda/layer4_half.py` | Layer 4: the matrix-multiply backend switch `set_matmul`, and the mixed-precision `matmul`, `bmm` and gradient scaling |
 | `opencuda/_metal.py` | Plumbing: reaches the Metal API through pyobjc-core |
 | `examples/` | `saxpy.py`, `mnist_mlp.py`, `tiny_gpt.py` and `prepare_philosophy.py`, `cartpole.py`, `cuda_dialect.py`, `mandelbrot.py`, `words.py` |
 | `examples/out/` | Images the examples write (git-ignored) |
@@ -844,15 +907,16 @@ python3 -m pytest tests -q
 MTL_DEBUG_LAYER=1 python3 -m pytest tests -q
 ```
 
-On the test machine both commands report 811 passed. The second turns on Metal's API validation layer, a cheap extra check of how the runtime uses Metal.
+On the test machine both commands report 917 passed. The second turns on Metal's API validation layer, a cheap extra check of how the runtime uses Metal.
 
 - **`test_kernels.py`** compares every kernel with numpy, including sizes that don't divide evenly by the block and blocks that aren't a power of two. Output buffers carry a sentinel tail, so a kernel that writes past the end is caught.
-- **`test_runtime.py`** covers error paths, asynchronous behaviour and memory. The memory tests watch both GPU memory and the number of live buffers.
-- **`test_blas.py`** checks the layer 3 interfaces.
+- **`test_runtime.py`** covers error paths, asynchronous behaviour and memory. The memory tests watch both GPU memory and the number of live buffers. It also covers the caching allocator: buffers no longer in use are reused; freed buffers, buffers that handed out a view and oversized ones stay out of the cache; a reused buffer waits for queued kernels; and "poisoning" the cache leaves the results of every model bit for bit unchanged.
+- **`test_blas.py`** checks the layer 3 interfaces, including row counts that take `column_sum` several rounds.
 - **`test_matmul_ladder.py`** checks every ladder level against numpy in float64.
 - **`test_autograd.py`** checks gradients against a hand-written numpy version and, if installed, MLX. It also covers graph lifetime, memory, and a short training run.
 - **`test_cuda_dialect.py`** covers the shim: each translation rule, the header CUDA run on the GPU, and each refusal.
 - **`test_transformer.py`** covers the GPT: its kernels against numpy, its operations and the whole model against MLX, AdamW against numpy, causality and memory (see [How the GPT was checked](#how-the-gpt-was-checked)).
+- **`test_half.py`** covers mixed precision: the half matrix-multiply kernels against numpy, the layer 3 interface and thread count, and in layer 4 the switch, converting each half copy only once, gradient scaling, the whole small GPT against MLX, reproducible training and no GPU memory leaks (see [How the GPT was checked](#how-the-gpt-was-checked)).
 - **`test_rl.py`** covers RL: each kernel against numpy, the environment step by step, the weighted cross-entropy against MLX, one whole update against an independent reference, learning, reproducibility, memory, and the zero gradient of a batch where every episode is full (see [How the RL code was checked](#how-the-rl-code-was-checked)).
 
 ## Regenerating the figures

@@ -59,6 +59,11 @@ def download(buf, dtype, shape):
     return rt.to_host(buf, dtype, shape)
 
 
+def empty_cache():
+    """转发第 2 层的 empty_cache()(第 4 层和示例不直接碰第 2 层):把缓存里没人用的 buffer 还掉,对应 torch.cuda.empty_cache()。"""
+    rt.empty_cache()
+
+
 # ---------------------------------------------------------------- 矩阵乘
 
 def _tiled_backend(filename, rows, cols, block):
@@ -234,12 +239,19 @@ def column_sum(x, rows, cols):
     cuDNN 里是 cudnnReduceTensor 做加法归约,输出描述符里要被加掉的那一维设成 1
     (文档:"The dimensions equal to 1 indicate the dimensions of A to be reduced")。
     只用 cuBLAS 的话,常见写法是 cublasSgemv 乘一个全 1 向量;这是惯用法,不是专门的 API。
+
+    kernel 一轮把每列 256 行一段加成部分和,得 [ceil(rows/256) × cols],一轮轮做到只剩一段,
+    和 sum_all 一样全在 GPU 上(见 bias.metal)。rows ≤ 256 时只有一轮。
     """
     _need(x, rows * cols, "x")
-    out = _out(cols)
-    _kernel("bias.metal", "column_sum").launch(
-        _blocks(cols), _BLOCK, np.uint32(rows), np.uint32(cols), x, out)
-    return out
+    while True:
+        segments = _blocks(rows)
+        out = _out(segments * cols)
+        _kernel("bias.metal", "column_sum").launch(
+            _blocks(segments * cols), _BLOCK, np.uint32(rows), np.uint32(cols), x, out)
+        if segments == 1:
+            return out
+        x, rows = out, segments
 
 
 def sum_all(x, n):

@@ -46,12 +46,19 @@ def memory_allocated():
     """本进程在这块 GPU 上分配的总字节数,Metal 驱动统计(MTLDevice.currentAllocatedSize)。
 
     CUDA 运行时没有完全对应的调用:cudaMemGetInfo 的 total - free 是整张卡的数,含别的进程。
-    这个数包括 buffer、pipeline 等所有 Metal 资源,不等于 malloc 字节数之和。
+    这个数包括 buffer、pipeline 等所有 Metal 资源,不等于 malloc 字节数之和;也包括缓存里没人用的 buffer
+    (见 empty_cache),所以相当于 PyTorch 的 torch.cuda.memory_reserved(),不是 torch.cuda.memory_allocated()。
     """
     return int(_device.currentAllocatedSize())
 
 
 # ---------------------------------------------------------------- 内存
+
+CACHE_LIMIT = int(_device.recommendedMaxWorkingSetSize()) // 4   # 缓存最多放多少字节,放不下的那一块直接还掉;设成 0 就不缓存
+CACHE_BLOCK_LIMIT = 256 << 20   # 单块超过这么多字节的不进缓存。两个取值的依据见 empty_cache
+_cache = {}             # 字节数 → 这个大小、没人用了的 MTLBuffer 列表
+_cached_bytes = 0       # 缓存里现有的字节数
+
 
 class DeviceBuffer:
     """一块 GPU 内存:cudaMalloc 给你的那个 device 指针,外加字节数。"""
@@ -59,6 +66,20 @@ class DeviceBuffer:
     def __init__(self, mtl_buffer, nbytes):
         self._mtl = mtl_buffer
         self.nbytes = nbytes
+        self._viewed = False   # 给出过 view() 的不进缓存
+
+    def __del__(self):
+        """Python 里最后一个引用消失:底层 MTLBuffer 放进缓存,下次 malloc 同样字节数时直接拿去用(见 empty_cache)。
+        free() 过的、给出过 view() 的、单块太大或缓存放不下的,照旧放掉。这里只动 Python 的容器,不调 Metal;
+        解释器退出时模块的全局变量可能已经是 None,出错就不缓存了。"""
+        global _cached_bytes
+        try:
+            if (self._mtl is not None and not self._viewed and self.nbytes <= CACHE_BLOCK_LIMIT
+                    and _cached_bytes + self.nbytes <= CACHE_LIMIT):
+                _cache.setdefault(self.nbytes, []).append(self._mtl)
+                _cached_bytes += self.nbytes
+        except Exception:
+            pass
 
     def _alive(self):
         if self._mtl is None:
@@ -69,11 +90,18 @@ class DeviceBuffer:
         """主机端的零拷贝 numpy 视图。独立显卡的 device 指针主机不能解引用,CUDA 里最接近的是
         cudaMallocManaged 的统一内存。
 
-        视图**不会**等 GPU。launch 返回时 kernel 可能还没跑完:这时读视图会读到旧值或半新半旧,
-        写视图会和 kernel 抢同一块内存。先 synchronize(),或者改用会先等 GPU 的 memcpy_dtoh / to_host。
+        取视图时先 synchronize()(这块内存可能刚从缓存里拿出来,上一个用户排队中的 kernel 还在读写它)。之后再 launch 的 kernel
+        视图**不会**等:没跑完时读到旧值或半新半旧,写会和它抢同一块内存;先 synchronize(),或改用 memcpy_dtoh / to_host。
 
         视图拿着底层的 MTLBuffer,所以 free() 之后内存也要等视图被回收才真正释放,不会悬空。
+        给出过视图的 buffer 析构时不进缓存:不然它被 malloc 再发出去,视图就和别人的数据重叠了。
         """
+        self._viewed = True
+        synchronize()
+        return self._host(dtype, shape)
+
+    def _host(self, dtype, shape):
+        """view() 的内部版本,不打「给出过视图」的标记:memcpy 里拷完就丢的临时视图用它。"""
         dtype = _check_dtype(dtype)
         shape = (shape,) if isinstance(shape, (int, np.integer)) else tuple(shape)
         need = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
@@ -83,10 +111,16 @@ class DeviceBuffer:
 
 
 def malloc(nbytes):
-    """对应 cudaMalloc(&ptr, nbytes)。分配 storageModeShared 的 MTLBuffer,CPU 和 GPU 共用。"""
+    """对应 cudaMalloc(&ptr, nbytes)。分配 storageModeShared 的 MTLBuffer,CPU 和 GPU 共用。
+    先从缓存里拿同样字节数的(里面是上一个用户留下的旧数据,它排队中的 kernel 可能还在读写,GPU 上按提交顺序排在你前面);
+    缓存里没有才新分配(全 0)。cudaMalloc 也不清零(文档:"The memory is not cleared"),kernel 不能指望输出 buffer 一开始是 0。"""
+    global _cached_bytes
     nbytes = operator.index(nbytes)   # 只收整数:1.5 不会被悄悄截成 1
     if nbytes <= 0:
         raise ValueError(f"nbytes 必须是正数,收到 {nbytes}")
+    if _cache.get(nbytes):
+        _cached_bytes -= nbytes
+        return DeviceBuffer(_cache[nbytes].pop(), nbytes)
     mtl_buffer = _device.newBufferWithLength_options_(nbytes, _metal.RESOURCE_STORAGE_MODE_SHARED)
     if mtl_buffer is None:
         raise MemoryError(f"GPU 分配 {nbytes} 字节失败")
@@ -94,13 +128,31 @@ def malloc(nbytes):
 
 
 def free(buf):
-    """对应 cudaFree(ptr)。之后再用这个 DeviceBuffer 会报错。
+    """对应 cudaFree(ptr)。之后再用这个 DeviceBuffer 会报错。底层内存真的还掉,不进缓存。
 
     和 CUDA 不同,这里只是放掉运行时手里的引用。还在排队的 kernel 不受影响(command buffer
     自己 retain 了用到的 buffer),活着的 view() 也不受影响;最后一个引用消失时才真正释放。
     """
     buf._alive()
     buf._mtl = None
+
+
+def empty_cache():
+    """把缓存里的 buffer 全部还掉。对应 torch.cuda.empty_cache()(文档:"Calling empty_cache() releases all unused cached
+    memory from PyTorch");CUDA 运行时里最接近的是给 cudaMallocAsync 的内存池调 cudaMemPoolTrimTo(文档:"Tries to release
+    memory back to the OS")。cudaMalloc 自己不缓存,PyTorch 的缓存分配器在框架那一层(文档:"PyTorch uses a caching memory
+    allocator to speed up memory allocations");放在这一层,是因为只有 DeviceBuffer 的析构能确定地知道「没人用了」。
+
+    为什么缓存(2026-12-04,M5 Max 实测):kernel 往刚分配的 buffer 里写,新内存交给 GPU 只有约 50 GB/s(100 MB 一块,新的
+    2.3 ms,复用的 0.35 ms);上下文 256、宽 384、6 层的小 GPT 每步要分配约 14 GB。代价:缓存里的 buffer 可能还被排队中的
+    kernel 读写着,再发出去之后新的读写排在它们后面(tracked 资源,和 SGD 原地更新靠的是同一条)。结果是对的,但本来能在
+    GPU 上重叠的 kernel 被串成一条:CartPole 整体因此慢 13%,所以超过 CACHE_BLOCK_LIMIT 的单块不缓存,它就不慢了;用 naive
+    矩阵乘训练小 GPT 仍慢 5% 到 9%(用 mpp、half 时快 1.1 到 2.7 倍)。总上限 CACHE_LIMIT 取 GPU 建议工作集的四分之一(本机
+    7.0 GiB),那个小 GPT 用 half 训练时缓存的峰值是 7.1 GiB。
+    """
+    global _cached_bytes
+    _cache.clear()
+    _cached_bytes = 0
 
 
 def memcpy_htod(dst, src):
@@ -114,7 +166,7 @@ def memcpy_htod(dst, src):
     src = _host_array(src)
     _check_fits(src.nbytes, dst)
     synchronize()
-    dst.view(np.uint8, src.nbytes)[:] = src.reshape(-1).view(np.uint8)
+    dst._host(np.uint8, src.nbytes)[:] = src.reshape(-1).view(np.uint8)
 
 
 def memcpy_dtoh(dst, src):
@@ -128,7 +180,7 @@ def memcpy_dtoh(dst, src):
     _check_dtype(dst.dtype)
     _check_fits(dst.nbytes, src)
     synchronize()
-    dst.reshape(-1).view(np.uint8)[:] = src.view(np.uint8, dst.nbytes)
+    dst.reshape(-1).view(np.uint8)[:] = src._host(np.uint8, dst.nbytes)
 
 
 def _check_dtype(dtype):

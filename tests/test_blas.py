@@ -88,6 +88,18 @@ def test_add_bias_and_column_sum():
                                x.astype(np.float64).sum(axis=0), rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("rows,cols", [(257, 3), (512, 1), (4096, 384), (65536, 2), (65537, 2), (70000, 5)])
+def test_column_sum_many_rows(rows, cols):
+    """rows > 256 时一轮轮分段求和,直到只剩一段。65536 行两轮;65537 行第二轮剩 257 段,还得第三轮(70000 也是)。
+    输入只取 -2 到 2 的整数:部分和的绝对值不超过 2·70000 < 2²⁴,float32 算起来没有舍入,结果必须逐位等于整数和。
+    (用舍入误差的上界 γ_rows·Σ|x| 当容差的话,界比真实误差大约 10⁷ 倍,漏掉整段的行都测不出来。)"""
+    x = rng.integers(-2, 3, (rows, cols)).astype(np.float32)
+    got = host(blas.column_sum(blas.upload(x), rows, cols), cols)
+    np.testing.assert_array_equal(got, x.astype(np.int64).sum(axis=0).astype(np.float32))
+    with pytest.raises(ValueError, match="x 应该有"):
+        blas.column_sum(blas.upload(x), rows + 1, cols)
+
+
 @pytest.mark.parametrize("n", [1, 64, 256, 257, 70000])   # 70000 要 3 轮
 def test_sum_all(n):
     x = rand(n)

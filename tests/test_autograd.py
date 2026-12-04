@@ -267,10 +267,12 @@ def test_training_does_not_leak_or_deadlock():
         for _ in range(20):   # 预热:kernel 都编译好、pipeline 都建好
             step()
         rt.synchronize()
+        rt.empty_cache()   # 缓存里没人用的 buffer 不算泄漏;量之前先清掉,量的就只是活着的
         before, buffers_before = rt.memory_allocated(), live_buffers()
         for _ in range(300):
             step()
         rt.synchronize()
+        rt.empty_cache()
         after, buffers_after = rt.memory_allocated(), live_buffers()
     finally:
         gc.enable()

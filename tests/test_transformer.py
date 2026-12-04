@@ -548,10 +548,12 @@ def test_gpt_training_does_not_leak():
         for _ in range(5):
             step()
         rt.synchronize()
+        rt.empty_cache()   # 缓存里没人用的 buffer 不算泄漏;量之前先清掉,量的就只是活着的
         before, buffers_before = rt.memory_allocated(), live_buffers()
         for _ in range(50):
             step()
         rt.synchronize()
+        rt.empty_cache()
         after, buffers_after = rt.memory_allocated(), live_buffers()
     finally:
         gc.enable()

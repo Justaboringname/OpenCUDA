@@ -17,6 +17,11 @@ layernorm.metal、adamw.metal。
 模型按字符写字,只认训练语料里出现过的字符;它是接着往下写,不是回答问题。
 
 运行:python3 -I examples/tiny_gpt.py [--steps 3000] [--lr 3e-3] [--text 路径] [--chars 500] [--temperature 0.8]
+     [--matmul naive|mpp|half]
+--matmul 选训练(和训练中评估)用的矩阵乘后端,生成一律用 naive。half(默认)是混合精度:矩阵乘的输入转成 half,
+用 Metal 4 的 matmul2d 乘,按 float 累加,其余运算和参数仍是 float32(推断用上了 M5 的 Neural Accelerator,没有证实),
+见 opencuda/layer4_half.py。naive、mpp 等阶梯上的后端全程 float32。half 和 mpp 要 Metal 4(macOS 26 以上);
+更老的系统用 --matmul naive。
 """
 import argparse
 import math
@@ -30,6 +35,7 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)   # 让脚本找到 opencuda 包
 from opencuda.layer4_autograd import Tensor, cross_entropy, no_grad   # import torch, torch.nn.functional as F
+from opencuda.layer4_half import CHOICES, set_matmul   # 矩阵乘的后端;"half" 是混合精度,PyTorch 的对照见那个文件
 from opencuda.layer4_transformer import GPT, AdamW, load_gpt, save_gpt   # 模型、torch.optim.AdamW、存取权重
 
 
@@ -102,7 +108,10 @@ def opening(chars):
 def generate(model, chars, prompt):
     """接着 prompt 写 args.chars 个字符。每次把最后最多 context 个字符送进模型,GPU 前向出 logits,
     拿回主机按温度做 softmax、抽一个字符。
-    PyTorch:logits = model(idx)[:, -1, :] / temperature;idx_next = torch.multinomial(F.softmax(logits, -1), 1)"""
+    PyTorch:logits = model(idx)[:, -1, :] / temperature;idx_next = torch.multinomial(F.softmax(logits, -1), 1)
+    生成一律用 naive 后端(全程 float32),不看 --matmul:一次只算一条序列,时间花在发射次数上,half 多出的转换反而慢
+    (2000 个字符 6.7 秒对 4.5 秒)。所以读回权重生成的文字,和训练完直接生成的逐字节相同。"""
+    set_matmul("naive")
     sampler, ids = np.random.default_rng(args.seed), [chars.index(c) for c in prompt]
     with no_grad():
         for _ in range(args.chars):
@@ -136,6 +145,9 @@ parser.add_argument("--prompt", default=None, help="生成从这段文字接着�
 parser.add_argument("--save", default=os.path.join(ROOT, "examples", "out", "tiny_gpt.npz"),
                     help="训练完把权重存到这个文件;给空字符串就不存")
 parser.add_argument("--load", default=None, help="不训练,读这个文件里的权重直接生成(训练用的参数这时都不起作用)")
+parser.add_argument("--matmul", default="half", choices=CHOICES,
+                    help="训练用的矩阵乘后端:half(默认)是混合精度,见 opencuda/layer4_half.py;naive、mpp 等全程 float32。"
+                         "half 和 mpp 要 macOS 26 以上,更老的系统用 naive")
 
 
 def train_gpt():
@@ -165,7 +177,8 @@ def train_gpt():
     opt = AdamW(model.parameters(), lr=args.lr)
     n_params = sum(p.size for p in model.parameters())
     print(f"GPT:上下文 {T},宽度 {args.width},{args.heads} 个头,{args.layers} 层,MLP {4 * args.width},参数 {n_params:,} 个;"
-          f"batch {B},AdamW(lr 峰值 {args.lr},前 100 步线性升温,之后余弦降到十分之一,weight_decay 0.01),{args.steps} 步")
+          f"batch {B},AdamW(lr 峰值 {args.lr},前 100 步线性升温,之后余弦降到十分之一,weight_decay 0.01),{args.steps} 步"
+          f";矩阵乘用 {args.matmul}")
 
     # 4. 训练。每一步:随机取 B 个窗口拷上 GPU → 前向 → 反向 → AdamW → item() 取回 loss。
     #    评估用固定的几批窗口,每次一样,前后好比。
@@ -195,6 +208,7 @@ def train_gpt():
 
 
 args = parser.parse_args()
+set_matmul(args.matmul)
 start = time.perf_counter()
 if args.load:   # 不训练:读回上次存下的形状、字符表和权重
     model, chars = load_gpt(args.load)
