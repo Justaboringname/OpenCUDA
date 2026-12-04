@@ -6,3 +6,4 @@ data/
 bench/results/mine.json
 .DS_Store
 .backup/
+examples/out/

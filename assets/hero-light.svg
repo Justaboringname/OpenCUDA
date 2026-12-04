@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="420" viewBox="0 0 1280 420" role="img" aria-labelledby="t">
-<title id="t">Open CUDA: CUDA's four layers, each built tiny, on the Apple GPU (Metal). Wired top to bottom; trains MNIST. The four layers and their CUDA counterparts: 4 framework, CUDA's PyTorch; 3 library, CUDA's cuBLAS; 2 runtime, CUDA's libcudart; 1 kernel, CUDA's __global__.</title>
+<title id="t">Open CUDA: A CUDA-like stack, written from scratch on Metal: pre-training and RL on your own Mac. The four layers and their CUDA counterparts: 4 framework, CUDA's PyTorch; 3 library, CUDA's cuBLAS; 2 runtime, CUDA's libcudart; 1 kernel, CUDA's __global__.</title>
 <style>
 .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
@@ -19,11 +19,11 @@
 .hdr { font-size: 19px; letter-spacing: 2px; }
 </style>
 <rect x="0.5" y="0.5" width="1279" height="419" rx="20" fill="#faf9f5" stroke="#e6e3d9" stroke-width="1"/>
-<text class="mono eyebrow mu" x="72" y="104">TEACHING PROJECT · METAL</text>
+<text class="mono eyebrow mu" x="72" y="104">OPEN SOURCE · APPLE SILICON</text>
 <text class="sans title tx" x="68" y="190" style="font-size:76px">Open CUDA</text>
-<text class="sans tag mu" x="72" y="250">CUDA's four layers, each built tiny,</text>
-<text class="sans tag mu" x="72" y="290">on the Apple GPU (Metal).</text>
-<text class="sans tag mu" x="72" y="330">Wired top to bottom; trains MNIST.</text>
+<text class="sans tag mu" x="72" y="250">A CUDA-like stack, written from</text>
+<text class="sans tag mu" x="72" y="290">scratch on Metal: pre-training</text>
+<text class="sans tag mu" x="72" y="330">and RL on your own Mac.</text>
 <text class="mono hdr mu" x="764" y="94">LAYER</text>
 <text class="mono hdr mu" x="1194" y="94" text-anchor="end">IN CUDA</text>
 <text class="mono cap mu num" x="686" y="151.0" text-anchor="middle">4</text>

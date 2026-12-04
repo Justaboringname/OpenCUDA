@@ -25,7 +25,7 @@ CUDA 一侧核对过 CUDA Programming Guide 的 C++ Language Extensions 一章�
 | warp,`warpSize`(32) | SIMD-group,`[[threads_per_simdgroup]]` | 本机 M5 Max 上也是 32。见下方说明 4 |
 | `kernel<<<grid, block>>>(args)` | `dispatchThreadgroups:threadsPerThreadgroup:` | 在第 2 层 `Kernel.launch` 里 |
 | `__device__ float f(...)` | 普通的 C++ 函数 | 在 GPU 上执行、由 kernel 或其他 GPU 函数调用的辅助函数,MSL 里不用修饰;指针参数照样写地址空间,引用写 `thread float&`(见 `softmax_xent.metal`) |
-| `expf`、`logf`、`fmaxf` | `exp`、`log`、`fmax` | MSL 靠重载区分类型,不带 `f` 后缀。MSL 另有 `max`,但规范只对 `fmax` 写明「一个参数是 NaN 就返回另一个」,和 `fmaxf` 一致,所以用 `fmax`。精确版还是快速版看编译选项,见第 2 层 `compile()` |
+| `expf`、`logf`、`fmaxf`、`sinf`、`cosf` | `exp`、`log`、`fmax`、`sin`、`cos` | MSL 靠重载区分类型,不带 `f` 后缀(垫片认的八个数学函数见 `layer1_cuda_dialect.py` 的规则 8)。MSL 另有 `max`,但规范只对 `fmax` 写明「一个参数是 NaN 就返回另一个」,和 `fmaxf` 一致,所以用 `fmax`。精确版还是快速版看编译选项,见第 2 层 `compile()` |
 | warp 编号 `threadIdx.x / 32`、lane 编号 `threadIdx.x % 32` | `[[simdgroup_index_in_threadgroup]]`、`[[thread_index_in_simdgroup]]` | 见 `matmul_simdgroup.metal` |
 | `__half`、`__float2half(x)` | `half`、`half(x)` | 都是舍入到最近、一样近取偶;本机实测 `float_to_half` 和 numpy 的 `astype(np.float16)` 逐位相同 |
 | `nvcuda::wmma`:`fragment`、`fill_fragment`、`load_matrix_sync`、`mma_sync`、`store_matrix_sync` | `simdgroup_float8x8`、`make_filled_simdgroup_matrix`、`simdgroup_load`、`simdgroup_multiply_accumulate`、`simdgroup_store` | 一个 warp / SIMD-group 合起来算一个小矩阵的乘加。见下方说明 5 |
@@ -59,6 +59,51 @@ CUDA 一侧核对过 CUDA Programming Guide 的 C++ Language Extensions 一章�
 
 本项目自己的约定:参数顺序是尺寸在前、标量其次、指针最后(和 cuBLAS 一样尺寸先行),`[[buffer(i)]]` 从 0 开始
 按声明顺序编号,`launch` 的第 i 个参数绑到 `buffer(i)`。每个 kernel 都检查越界,因为 grid × block 常常多于元素数。
+
+## GPT 用到的 kernel
+
+上表是逐个语法点的对照;GPT 用到的 kernel 对应的是库函数,下面照 `attention.metal`、`layernorm.metal`、`adamw.metal`
+的开头和 `opencuda/layer3_transformer.py` 的 docstring 列出(2026-12 对着官方文档核过)。标了「推出来的」两处,是从文档的定义
+推出来的,文档里没有这句原话。
+
+| 本仓库的 kernel | CUDA 一侧 | PyTorch |
+|---|---|---|
+| 批量矩阵乘 `bmm`(`attention.metal`) | `cublasSgemmStridedBatched`。行主序要把 A、B 对调、m、n 对调,转置标志跟着各自的矩阵走,写法见第 3 层 `bmm` 的 docstring | `torch.bmm(a, b)`,转置写成 `b.transpose(1, 2)` |
+| 换轴 `permute0213`(`attention.metal`),拆头、并头用 | cuBLAS 没有对应的函数。cuDNN 里最接近的是 `cudnnTransformTensor`:输入的描述符按换过的轴写步长,拷出来就是换轴(推出来的);它从 cuDNN 9.0 起标成了 deprecated | `x.permute(0, 2, 1, 3).contiguous()` |
+| 带因果掩码的按行 softmax:`causal_softmax_forward`、`causal_softmax_backward`(`attention.metal`) | 前向没有一个 cuDNN 调用直接对应:`cudnnSoftmaxForward` 只算 softmax,没有掩码,它的 alpha 乘在结果上,不缩放输入。反向对应 `cudnnSoftmaxBackward`,取 alpha = scale、beta = 0(推出来的);掩码不用另给,被遮住的格子 y 正好是 0 | `(x * scale).masked_fill(mask, float("-inf")).softmax(-1)`;`F.scaled_dot_product_attention(q, k, v, is_causal=True)` 把 QKᵀ、缩放、掩码、softmax、乘 V 合成一次调用 |
+| LayerNorm:`layernorm_forward`、`layernorm_backward`(`layernorm.metal`) | cuBLAS 没有对应。cuDNN 旧 API 的 `cudnnNormalizationForwardTraining` 只有逐激活、逐通道两种模式(batch norm 的做法),也没有直接对应 | 前向 `torch.native_layer_norm(x, (cols,), gamma, beta, 1e-5)`,同样返回 (y, mean, rstd);反向是 aten 算子 `native_layer_norm_backward`,要写 `torch.ops.aten.native_layer_norm_backward` |
+| AdamW 的一步 `adamw`(`adamw.metal`) | cuBLAS、cuDNN 里没有优化器 | `torch.optim.AdamW` 的 `step()` |
+
+写法上和前面的 kernel 一样,只多了两处:`bmm` 用三维 grid,第三维(z)管第几组,CUDA 写 `dim3(gx, gy, batch)`、
+MSL 用 `uint3 [[thread_position_in_grid]]` 的 `.z`;`causal_softmax` 和 LayerNorm 一个线程管一整行,T、C 上千时该换成
+一行一个 block、在 block 内归约。LayerNorm 的 dγ、dβ 不在 kernel 里累加(所有线程都要往同一格加,会有数据竞争),
+反向只写出每格的 dy·x̂,由第 3 层交给 `bias.metal` 的 `column_sum` 按列加。
+
+## 强化学习用到的 kernel
+
+CartPole 上的 REINFORCE 用到两个文件:`cartpole.metal` 是环境,`reinforce.metal` 管抽动作、折扣回报、减基线和带权交叉熵。
+cuBLAS、cuDNN 里没有环境、抽样、回报这些东西,所以下表多数行没有对应的 CUDA 库函数,写的是 PyTorch 或 Gymnasium 里做同一件事
+的写法。下面照 `cartpole.metal`、`reinforce.metal` 的开头和 `opencuda/layer3_rl.py` 的 docstring 列出。
+
+| 本仓库的 kernel | CUDA 一侧 | PyTorch / Gymnasium |
+|---|---|---|
+| 环境走一步 `cartpole_step`(`cartpole.metal`) | 没有对应的库函数 | Gymnasium 的 `env.step(action)`,一次一个环境,在 CPU 上用 float64 算;它另有 `CartPoleVectorEnv`,用 numpy 一次走一批,也在 CPU 上 |
+| 按 softmax 抽动作 `sample_actions`(`reinforce.metal`) | 没有直接对应的库函数 | `torch.distributions.Categorical(logits=logits).sample()`。随机数由主机生成后拷上来,PyTorch 用自己的生成器,所以抽到的动作不会逐个相同,只是分布相同 |
+| 取 logits 最大的动作 `greedy_actions`(`reinforce.metal`),评估时用 | cuBLAS 的 `cublasIsamax` 找的是绝对值最大的,不是一回事 | `logits.argmax(dim=1)`(文档说有多个最大值时返回第一个;这里一样大也取编号小的) |
+| 折扣回报 `discounted_returns`(`reinforce.metal`) | 没有对应的库函数 | PyTorch 也没有;常见写法是在 CPU 上对一局的奖励倒着循环 |
+| 减基线 `center_returns`(`reinforce.metal`) | 没有直接对应的库函数 | PyTorch 的常见写法(pytorch/examples 的 reinforce.py)是一局一局在 CPU 上减均值、除以标准差,见 `opencuda/layer4_rl.py` 里 `reinforce_loss` 的 docstring |
+| 带权交叉熵 `weighted_xent_forward`、`weighted_xent_backward`(`reinforce.metal`) | cuDNN 没有对应的调用(理由同 `layer3_blas.softmax_cross_entropy`) | `F.cross_entropy(logits, labels, reduction='none') * weights * scale`。`F.cross_entropy` 自己的 `weight` 参数是按类别的权重,不是按行的,对不上 |
+
+写法上和前面的 kernel 一样,都是一维 grid:`cartpole.metal` 一个线程管一个环境;`reinforce.metal` 里除了 `center_returns`
+一个线程管一列(一个时间步 t),都是一个线程管一行(一个环境或一个样本),在行内自己循环。数据按环境排,`[n, steps]` 的表里
+第 i 个环境第 t 步在 k = i·steps + t。环境和策略都放在 GPU 上、一整批 rollout 中间不回主机,是 NVIDIA Isaac Gym 的思路
+(Makoviychuk 等 2021,arXiv:2108.10470);它的物理仿真在 GPU 上怎么分线程,这里没查。
+
+`cartpole_step` 的式子、常数、积分顺序和结束条件照 Gymnasium CartPole-v1 的源码逐项核对过,但本机没装 Gymnasium,没和它的
+输出对拍;这里用 float32,Gymnasium 用 float64,轨迹会慢慢分开。另一处不同是不自动重置:结束了的环境停着不动、奖励记 0,
+整批环境可以一起走满 steps 步。它的 CUDA 写法用到 `sinf`、`cosf`,垫片的规则 8 因此加了这两个函数。`center_returns`
+先减去这一列的最大值再求平均,是为了舍入:直接求和再除,float32 的误差在回报全一样时(所有局都走满)会变成本该是 0 的
+优势里的噪声;先减最大值,这时优势逐位是 0。
 
 ## CUDA 方言垫片
 

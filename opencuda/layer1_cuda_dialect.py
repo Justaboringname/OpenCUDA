@@ -1,4 +1,4 @@
-r"""第 1 层收尾:CUDA 方言垫片。把一小块 CUDA C++ 子集翻成 MSL,由第 2 层 compile_cuda() 编译运行。
+r"""第 1 层:CUDA 方言垫片。把一小块 CUDA C++ 子集翻成 MSL,由第 2 层 compile_cuda() 编译运行。
 
 它不是兼容层(让 CUDA 程序跑在 Mac 上,CuMetal、mvcc 已经在做)。它只说明两件事:CUDA kernel 和
 MSL kernel 写法上的差距很薄;差距就在下面这几处。每条规则后面的「表:…」指 layer1_kernels/README.md
@@ -27,7 +27,7 @@ MSL kernel 写法上的差距很薄;差距就在下面这几处。每条规则�
    thread,即指针都当成指向全局内存:指向 __shared__ 数组或局部数组的指针、绑在全局内存上的引用,Metal 编译时
    报类型错;别的类型的指针 Metal 报 explicit address space。
    __device__ 函数里不能直接用 threadIdx 这四个(MSL 里它们只是 kernel 的参数),要由 kernel 传进去。(表:__device__)
-8. expf、logf、sqrtf、fabsf、fmaxf、fminf 去掉 f 后缀。数学函数只有这六个,别的(powf、floor……)Metal 报
+8. expf、logf、sqrtf、fabsf、fmaxf、fminf、sinf、cosf 去掉 f 后缀。数学函数只有这八个,别的(powf、floor……)Metal 报
    undeclared identifier。参数是整数时 MSL 的 float、half 两个版本一样匹配,Metal 报 ambiguous,先转成 float。(表:expf)
 9. #define、局部数组原样保留。(表:#define、局部数组)
 
@@ -49,6 +49,7 @@ unsigned 或指向它们的指针(__device__ 函数还可以是引用);返回值
   (如 #include <mma.h>);子集以外的双下划线关键字(__constant__、__restrict__、__shfl_sync……);
   主机端代码(<<<>>> 发射是第 2 层 Kernel.launch 的事)。
 没列出的写法(原子操作、texture……)原样交给 Metal 编译器,编不过就报 CompileError。
+已知不支持:给标量参数赋值(a *= 2.0f,CUDA 里合法)。规则 3 把它译成 constant 引用,Metal 报 const 错(行号对);指针参数可以重新赋值。
 
 已知不保证(翻译保证调的是同一个运算,不保证结果逐位相同):
 * 精度:CUDA 编程指南数学函数附录给 expf 2 ULP、logf 1 ULP,sqrtf 和除法 0 ULP;MSL 规范第 8 章另有一套上限,
@@ -80,7 +81,7 @@ _PARAM = re.compile(rf"(?:const\s+)?({_TYPE})\s*([*&]?)\s*([A-Za-z_]\w*)")
 _FUNC = re.compile(r"(__global__|__device__)\s+([\w\s]+?)\s*\b([A-Za-z_]\w*)\s*\(")
 _SPACE = re.compile(r"\s*")
 _DIRECTIVE = re.compile(r"^[ \t]*#(?:.*\\\n)*.*", re.M)   # 一整条预处理指令,含 \ 续行
-_MATH = ("exp", "log", "sqrt", "fabs", "fmax", "fmin")     # 规则 8
+_MATH = ("exp", "log", "sqrt", "fabs", "fmax", "fmin", "sin", "cos")     # 规则 8
 _HEAD = "#include <metal_stdlib>\n" + " ".join(
     f"using metal::{name};" for name in _MATH + ("threadgroup_barrier", "mem_flags")) + "\n#line 1\n"
 _RULES = [   # 函数体和 #define 里通用的改写:(模式, 换成什么)

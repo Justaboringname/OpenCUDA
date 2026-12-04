@@ -1,9 +1,9 @@
-"""第一课:在 Apple GPU 上跑 SAXPY(y = a*x + y)。
+"""在 Apple GPU 上跑 SAXPY(y = a*x + y)。
 
 从上往下读。每一步的注释里并排写了 CUDA 版本会怎么写。
 kernel 本身在 opencuda/layer1_kernels/saxpy.metal,先去看一眼。
 
-运行:python3 examples/01_saxpy.py
+运行:python3 examples/saxpy.py
 """
 import os
 import sys
@@ -65,7 +65,7 @@ assert np.allclose(y_out, want, rtol=1e-6, atol=1e-6)
 # 8. GPU 耗时。
 #    CUDA: cudaEventRecord(start); saxpy<<<...>>>(...); cudaEventRecord(stop);
 #          cudaEventSynchronize(stop); cudaEventElapsedTime(&ms, start, stop);
-#    只跑了一次,GPU 可能还没升频,这个数每次会差好几倍。正经的计时是第 3 阶段的事。
+#    只跑了一次,GPU 可能还没升频,这个数每次会差好几倍。正经的计时见 bench/matmul_ladder.py。
 print(f"GPU 耗时:{launch.elapsed_ms():.3f} ms")
 
 # 9. 释放。

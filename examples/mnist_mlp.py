@@ -1,10 +1,10 @@
-"""第二课:在 Apple GPU 上训练一个 MNIST 手写数字分类器。
+"""在 Apple GPU 上训练一个 MNIST 手写数字分类器。
 
 784 → 128 → 10 的两层全连接网络(MLP),batch 64,SGD。前向、反向、参数更新全在 GPU 上,
 一路穿过四层:这个脚本(相当于你写的 PyTorch 训练脚本)→ 第 4 层 autograd / nn
 → 第 3 层 blas → 第 2 层运行时 → 第 1 层 kernel。每一步旁边写了 PyTorch 版本会怎么写。
 
-运行:python3 -I examples/02_mnist_mlp.py [--epochs 1] [--limit N] [--lr 0.1]
+运行:python3 -I examples/mnist_mlp.py [--epochs 1] [--limit N] [--lr 0.1]
 加 -I 是因为 MNIST 是下载来的文件:-I 让 Python 不把脚本所在目录和用户级 site-packages 自动加进模块搜索路径
 (本脚本自己只把仓库根目录加进去)。
 """

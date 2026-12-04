@@ -1,4 +1,4 @@
-// saxpy.metal:y = a*x + y(Single-precision A·X Plus Y)。第一节课,所以下标的算法写全了。
+// saxpy.metal:y = a*x + y(Single-precision A·X Plus Y)。最简单的一个 kernel,所以下标的算法写全了。
 //
 // 等价的 CUDA 写法:
 //
@@ -31,6 +31,6 @@ kernel void saxpy(constant uint&      n         [[buffer(0)]],
                   uint                block_dim [[threads_per_threadgroup]],         // blockDim.x
                   uint                thread_idx [[thread_position_in_threadgroup]]) // threadIdx.x
 {
-    uint i = block_idx * block_dim + thread_idx;   // 就是 [[thread_position_in_grid]],下一个文件直接用它
+    uint i = block_idx * block_dim + thread_idx;   // 就是 [[thread_position_in_grid]],别的 kernel 直接用它
     if (i < n) y[i] = a * x[i] + y[i];
 }

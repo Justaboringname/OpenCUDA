@@ -1,0 +1,252 @@
+"""第 4 层:字符级 GPT 的运算、模块和优化器,对应 PyTorch 里的同名东西。只调第 3 层和 layer4_autograd。
+
+新运算照 layer4_autograd 的写法:在 GPU 上算出结果,用 _result 记下输入和反向闭包。反向闭包只捕获输入
+和前向顺手留下的 buffer(softmax 的输出、LayerNorm 每行的均值和 rstd),不捕获结果 Tensor 本身,
+所以没有引用环,backward() 一走完中间结果就回收。
+
+和 PyTorch 不同的地方:
+* 词嵌入不是查表,而是 one-hot 乘嵌入表(见 GPT.__call__)。
+* 激活一律留成二维 [B·T × C],批大小 B 由调用方告诉需要它的运算;注意力内部才是三维 (B·H, T, D)。
+* AdamW 的 step() 用完梯度把 .grad 设成 None,和 layer4_nn.SGD 一样。
+"""
+import math
+
+import numpy as np
+
+from . import layer3_blas as blas
+from . import layer3_transformer as lt
+from .layer4_autograd import Tensor, _floats, _result
+from .layer4_nn import Linear
+
+
+# ---------------------------------------------------------------- 运算
+
+def add(a, b):
+    """a + b,形状相同,对应 PyTorch 的 a + b。残差连接 x = x + f(x) 用它:x 被用了两次,
+    两条路传回的梯度由 backward() 相加(layer4_autograd 本来就支持)。反向:两边都原样收到 grad。"""
+    _floats(a, b)
+    if a.shape != b.shape:
+        raise ValueError(f"add 的两个形状要相同:{a.shape} 和 {b.shape}")
+
+    def backward(grad):
+        return (grad if a.requires_grad else None, grad if b.requires_grad else None)
+    return _result(blas.add(a.buf, b.buf, a.size), a.shape, (a, b), backward)
+
+
+def add_position(x, table, batch):
+    """位置嵌入:x[B·T × C] 的每个序列加同一份 table[:T]。PyTorch:x + pos_emb(torch.arange(T))。
+    把 x 看成 B 行、每行 T·C 个数,这就是 add_bias:table 的前 T·C 个数当 bias 广播到每一行,
+    反向是按列求和。只在 T 等于 table 的行数时能求 table 的梯度(训练时总是这样;生成时 T 较短,不求梯度)。"""
+    _floats(x, table)
+    rows, width = x.shape
+    T = rows // batch
+    if rows != batch * T or table.shape[1] != width or T > table.shape[0]:
+        raise ValueError(f"x {x.shape}、batch {batch} 和位置表 {table.shape} 对不上")
+
+    def backward(grad):
+        return (grad if x.requires_grad else None,
+                blas.column_sum(grad, batch, T * width) if table.requires_grad else None)
+    out = _result(blas.add_bias(x.buf, table.buf, batch, T * width), x.shape, (x, table), backward)
+    if out.requires_grad and table.requires_grad and T != table.shape[0]:
+        raise ValueError(f"序列长 {T} 比位置表短({table.shape[0]} 行),这时求不了位置表的梯度,请在 no_grad() 里用")
+    return out
+
+
+def layer_norm(x, gamma, beta):
+    """x[rows × C] 每行标准化,再乘 gamma[C]、加 beta[C],对应 F.layer_norm(x, (C,), gamma, beta)(eps = 1e-5)。"""
+    _floats(x, gamma, beta)
+    rows, cols = x.shape
+    y, mean, rstd = lt.layer_norm(x.buf, gamma.buf, beta.buf, rows, cols)
+
+    def backward(grad):
+        dx, dgamma, dbeta = lt.layer_norm_backward(x.buf, gamma.buf, mean, rstd, grad, rows, cols)
+        return tuple(d if t.requires_grad else None for d, t in zip((dx, dgamma, dbeta), (x, gamma, beta)))
+    return _result(y, x.shape, (x, gamma, beta), backward)
+
+
+def _permute0213(x, dims, shape):
+    """x 按 dims = (n0, n1, n2, n3) 看,交换中间两维,结果记成 shape。反向就是把梯度换回去。"""
+    n0, n1, n2, n3 = dims
+
+    def backward(grad):
+        return (lt.permute0213(grad, n0, n2, n1, n3),)
+    return _result(lt.permute0213(x.buf, n0, n1, n2, n3), shape, (x,), backward)
+
+
+def split_heads(x, batch, heads):
+    """拆头:[B·T × H·D] → (B·H, T, D),每个头一组。PyTorch:x.view(B, T, H, D).transpose(1, 2)。"""
+    _floats(x)
+    rows, width = x.shape
+    T, D = rows // batch, width // heads
+    if rows != batch * T or width != heads * D:
+        raise ValueError(f"{x.shape} 拆不成 batch {batch}、{heads} 个头")
+    return _permute0213(x, (batch, T, heads, D), (batch * heads, T, D))
+
+
+def merge_heads(x, batch):
+    """并头,split_heads 的逆:(B·H, T, D) → [B·T × H·D]。PyTorch:y.transpose(1, 2).contiguous().view(B, T, C)。"""
+    _floats(x)
+    groups, T, D = x.shape
+    heads = groups // batch
+    if groups != batch * heads:   # 不查的话,多出来的那几组会被悄悄丢掉
+        raise ValueError(f"{x.shape} 的组数不是 batch {batch} 的整数倍")
+    return _permute0213(x, (batch, heads, T, D), (batch * T, heads * D))
+
+
+def bmm(a, b, transpose_b=False):
+    """a (n, M, K) 和 b (n, K, N) 逐组相乘,得 (n, M, N),对应 torch.bmm(a, b)。transpose_b 时 b 是
+    (n, N, K),算 a·bᵀ,对应 torch.bmm(a, b.transpose(1, 2))。
+    反向:C = A·B 时 dA = dC·Bᵀ、dB = Aᵀ·dC;C = A·Bᵀ 时 dA = dC·B、dB = dCᵀ·A。转置都只是换步长。"""
+    _floats(a, b)
+    (n, M, K), (n2, P, Q) = a.shape, b.shape
+    N, K2 = (P, Q) if transpose_b else (Q, P)
+    if n != n2 or K != K2:
+        raise ValueError(f"bmm 形状对不上:{a.shape} 和 {b.shape}(transpose_b={transpose_b})")
+
+    def backward(grad):
+        if transpose_b:
+            da = lt.bmm(grad, b.buf, n, M, K, N) if a.requires_grad else None
+            db = lt.bmm(grad, a.buf, n, N, K, M, trans_a=True) if b.requires_grad else None
+        else:
+            da = lt.bmm(grad, b.buf, n, M, K, N, trans_b=True) if a.requires_grad else None
+            db = lt.bmm(a.buf, grad, n, K, N, M, trans_a=True) if b.requires_grad else None
+        return da, db
+    return _result(lt.bmm(a.buf, b.buf, n, M, N, K, trans_b=transpose_b), (n, M, N), (a, b), backward)
+
+
+def causal_softmax(x, scale):
+    """x (n, T, T) 每行 softmax(scale·x),第 i 行只看前 i + 1 个,其余是 0。PyTorch:
+    (x * scale).masked_fill(mask, float("-inf")).softmax(-1),mask 是对角线以上为 True 的 T×T 矩阵。
+    反向要用前向的输出 y:闭包捕获的是 y 这块 buffer,不是结果 Tensor,所以不成环。"""
+    _floats(x)
+    n, T, T2 = x.shape
+    if T != T2:
+        raise ValueError(f"causal_softmax 要 (n, T, T),收到 {x.shape}")
+    y = lt.causal_softmax(x.buf, n * T, T, scale)
+
+    def backward(grad):
+        return (lt.causal_softmax_backward(y, grad, n * T, T, scale),)
+    return _result(y, x.shape, (x,), backward)
+
+
+def one_hot(indices, classes):
+    """整数编号 → [n × classes] 的 float32 one-hot,在主机上做好拷上 GPU(装数据,和 from_numpy 一样是同步点)。
+    PyTorch 里是 F.one_hot(idx, classes).float(),在 GPU 上做。"""
+    indices = np.asarray(indices).reshape(-1)
+    if indices.min() < 0 or indices.max() >= classes:   # 负数会被 numpy 当成从后往前数,悄悄取错列
+        raise ValueError(f"编号要在 [0, {classes}) 里,收到 {indices.min()} 到 {indices.max()}")
+    out = np.zeros((len(indices), classes), np.float32)
+    out[np.arange(len(indices)), indices] = 1.0
+    return Tensor.from_numpy(out)
+
+
+# ---------------------------------------------------------------- 模块
+
+class LayerNorm:
+    """对应 nn.LayerNorm(width):gamma 初始为 1,beta 初始为 0。"""
+
+    def __init__(self, width):
+        self.gamma = Tensor.from_numpy(np.ones(width, np.float32), requires_grad=True)
+        self.beta = Tensor.from_numpy(np.zeros(width, np.float32), requires_grad=True)
+
+    def __call__(self, x):
+        return layer_norm(x, self.gamma, self.beta)
+
+    def parameters(self):
+        return [self.gamma, self.beta]
+
+
+class Block:
+    """一个 transformer 块,pre-LN(先 LayerNorm 再进子层,GPT-2 的做法):
+        x = x + 注意力(LN1(x));x = x + MLP(LN2(x)),MLP 是 Linear(C, 4C) → ReLU → Linear(4C, C)。
+    PyTorch 没有叫 GPT 块的类;最接近的是 nn.TransformerEncoderLayer(C, H, 4C, dropout=0, norm_first=True),
+    前向时传因果掩码。它的 q、k、v 合用一个形状 [3C, C] 的 in_proj_weight,这里是三个 Linear。"""
+
+    def __init__(self, width, heads, rng):
+        self.heads = heads
+        self.ln1, self.ln2 = LayerNorm(width), LayerNorm(width)
+        self.query, self.key, self.value, self.proj = (Linear(width, width, rng) for _ in range(4))
+        self.fc, self.out = Linear(width, 4 * width, rng), Linear(4 * width, width, rng)
+
+    def attention(self, h, batch):
+        """多头因果自注意力。PyTorch 一句 F.scaled_dot_product_attention(q, k, v, is_causal=True) 的事,这里拆开写。"""
+        q, k, v = (split_heads(f(h), batch, self.heads) for f in (self.query, self.key, self.value))
+        scores = bmm(q, k, transpose_b=True)                       # (B·H, T, T)
+        weights = causal_softmax(scores, 1.0 / math.sqrt(q.shape[2]))
+        return self.proj(merge_heads(bmm(weights, v), batch))      # (B·H, T, D) → [B·T × C]
+
+    def __call__(self, x, batch):
+        x = add(x, self.attention(self.ln1(x), batch))
+        return add(x, self.out(self.fc(self.ln2(x)).relu()))
+
+    def parameters(self):
+        mods = (self.ln1, self.query, self.key, self.value, self.proj, self.ln2, self.fc, self.out)
+        return [p for m in mods for p in m.parameters()]
+
+
+class GPT:
+    """只有解码器的字符级 transformer:嵌入 → layers 个 Block → LayerNorm → Linear 出每个字符的 logits。
+
+    初始化都用 PyTorch 的默认:Linear 是 U(-1/√in, 1/√in),嵌入表 N(0, 1)(nn.Embedding 的默认),
+    LayerNorm 的 gamma 为 1、beta 为 0。没有 dropout,输出层不和词嵌入共享权重。
+    PyTorch 本身没有 GPT 类,这里的结构照 GPT-2 / nanoGPT,激活用 ReLU(GPT-2 用 GELU)。
+    """
+
+    def __init__(self, vocab, context, width=128, heads=4, layers=3, seed=0):
+        rng = np.random.default_rng(seed)
+        self.vocab, self.context = vocab, context
+        self.token_table = Tensor.from_numpy(rng.standard_normal((vocab, width)).astype(np.float32), requires_grad=True)
+        self.position_table = Tensor.from_numpy(rng.standard_normal((context, width)).astype(np.float32),
+                                                requires_grad=True)
+        self.blocks = [Block(width, heads, rng) for _ in range(layers)]
+        self.ln_f = LayerNorm(width)
+        self.head = Linear(width, vocab, rng)
+
+    def __call__(self, idx):
+        """idx 是主机上 [B × T] 的整数数组(T ≤ context),返回 [B·T × vocab] 的 logits,第 b·T + t 行是
+        第 b 个序列看完前 t + 1 个字符后,对下一个字符的打分。
+
+        词嵌入:PyTorch 的 nn.Embedding 是查表(gather,第 i 行取 table[idx[i]]),反向是 scatter-add:
+        把每个位置的梯度加回 table 的第 idx[i] 行。同一个字符出现多次,就有多个线程往同一行加,GPU 上
+        要用原子加或先排序再分段求和,否则是数据竞争。这里换成 one_hot(idx) @ table:前向取出的一样是
+        那几行,反向是普通矩阵乘 one_hotᵀ @ grad,不需要新 kernel,也没有竞争;代价是多做了
+        vocab 倍的乘法(大多乘的是 0)。
+        """
+        batch = len(idx)
+        x = one_hot(idx, self.vocab) @ self.token_table             # [B·T × C]
+        x = add_position(x, self.position_table, batch)
+        for block in self.blocks:
+            x = block(x, batch)
+        return self.head(self.ln_f(x))
+
+    def parameters(self):
+        return ([self.token_table, self.position_table] + [p for b in self.blocks for p in b.parameters()]
+                + self.ln_f.parameters() + self.head.parameters())
+
+
+# ---------------------------------------------------------------- 优化器
+
+class AdamW:
+    """对应 torch.optim.AdamW(params, lr, betas, eps, weight_decay),默认值也一样;传进来的参数全都做
+    权重衰减(PyTorch 传一个参数列表时也是这样)。每个参数一个 adamw kernel(公式见 adamw.metal),
+    m、v 两块状态在 GPU 上,和参数一样大,从 0 起步。
+
+    每个参数各记自己更新了几步,和 PyTorch 的 state["step"] 一样:这一步没拿到梯度的参数不更新,也不加步数。
+    step() 用完梯度把 .grad 设成 None(见 layer4_nn.SGD)。改 self.lr 就能调学习率。
+    """
+
+    def __init__(self, params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01):
+        self.params = list(params)
+        self.lr, (self.beta1, self.beta2), self.eps, self.weight_decay = lr, betas, eps, weight_decay
+        self.state = [(blas.full(p.size, 0.0), blas.full(p.size, 0.0)) for p in self.params]
+        self.steps = [0] * len(self.params)
+
+    def step(self):
+        for i, (p, (m, v)) in enumerate(zip(self.params, self.state)):
+            if p.grad is None:
+                continue
+            self.steps[i] += 1
+            t = self.steps[i]
+            lt.adamw_step(p.buf, p.grad.buf, m, v, p.size, self.lr, self.beta1, self.beta2, self.eps,
+                          self.weight_decay, 1.0 - self.beta1 ** t, 1.0 - self.beta2 ** t)
+            p.grad = None

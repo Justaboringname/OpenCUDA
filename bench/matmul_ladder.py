@@ -1,4 +1,4 @@
-"""第三课:矩阵乘的性能阶梯。对第 3 层 MATMUL_BACKENDS 里的每个后端、每个方阵尺寸 N 计时,
+"""矩阵乘的性能阶梯。对第 3 层 MATMUL_BACKENDS 里的每个后端、每个方阵尺寸 N 计时,
 换算成 GFLOP/s = 2·N³ / 秒(每个乘加算两次浮点运算)。
 
 运行:python3 bench/matmul_ladder.py [--quick] [--sizes 256,512] [--backends naive,smem]

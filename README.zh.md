@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
-  <img src="assets/hero-light.svg" width="100%" alt="Open CUDA,一个基于 Metal 的教学项目:在 Apple GPU 上把 CUDA 的四层各做一个极小版,从上到下连通,能训练 MNIST。四层和它们在 CUDA 里的名字:4 框架,PyTorch;3 库,cuBLAS;2 运行时,libcudart;1 kernel,__global__ 函数。">
+  <img src="assets/hero-light.svg" width="100%" alt="Open CUDA,在 Apple Silicon 上从头写的一套类似 CUDA 的东西,建在 Metal 上:在自己的 Mac 上做预训练和强化学习。四层和它们在 CUDA 里的名字:4 框架,PyTorch;3 库,cuBLAS;2 运行时,libcudart;1 kernel,__global__ 函数。">
 </picture>
 
 <br>
@@ -11,63 +11,50 @@
 ![Python 3.9](https://img.shields.io/badge/python-3.9-788c5d?style=flat-square)
 ![Dependencies: numpy, pyobjc-core](https://img.shields.io/badge/deps-numpy%20%C2%B7%20pyobjc--core-788c5d?style=flat-square)
 ![Tested on M5 Max, macOS 27.2.1](https://img.shields.io/badge/tested%20on-M5%20Max%20%C2%B7%20macOS%2027.2.1-788c5d?style=flat-square)
-![Teaching project: CUDA ↔ Metal](https://img.shields.io/badge/teaching%20project-CUDA%20%E2%86%94%20Metal-d97757?style=flat-square)
+![CUDA-like stack for Apple silicon](https://img.shields.io/badge/CUDA--like%20stack-for%20Apple%20silicon-d97757?style=flat-square)
+![Written by Claude Mythos 5.2](https://img.shields.io/badge/written%20by-Claude%20Mythos%205.2-788c5d?style=flat-square)
 
 [English](README.md) · **简体中文**
 
-**在 Apple GPU 上把 CUDA 的四层各做一个极小版,从上到下连通,能训练 MNIST。**
+**在 Apple Silicon 上从头写的一套类似 CUDA 的东西:在自己的 Mac 上做预训练和强化学习。**
 
 </div>
 
-Open CUDA 在 Apple GPU 上用 Metal 把 CUDA 技术栈的四层(kernel、运行时、库、框架)各做了一个极小版,连起来以后能在 MNIST 上训练一个小网络。在 M5 Max 上 1 个 epoch(把训练集完整过一遍)约 1 秒,测试集准确率 96.12%。读者是没写过 GPU kernel 的人:每个 kernel 文件都把等价的 CUDA 写法放在 Metal 代码旁边,运行时的每个函数都写明它对应 CUDA 的哪个调用。
+Open CUDA 是在 Apple Silicon 上从头自己写的一套做 AI 预训练和强化学习的基础设施,类似于 CUDA,开源。它和 CUDA 技术栈一样分四层(kernel、运行时、库、框架),建在 Metal 上。在 M5 Max 上,它约 1 秒把一个 MNIST 分类器训练到 96.12%,不到两分钟预训练出一个字符级 GPT,约一分钟教会一个策略网络玩 CartPole(4,096 个环境在 GPU 上并行仿真)。
+
+这个项目是 Claude Mythos 5.2 写的,见[这是谁写的](#这是谁写的)。
 
 代码里的注释、docstring 和程序输出都是中文。
 
-## 这是什么,不是什么
+## 能做什么
 
-这是一个教学项目:读它,是为了看清 GPU 技术栈的每一层在干什么。它不是让 CUDA 程序跑在 Mac 上的工具。
+- **训练 MNIST 分类器。** 一个 784 → 128 → 10 的网络,1 个 epoch 约 1 秒,测试集准确率 96.12%;前向、反向、参数更新全在 GPU 上。见[训练一个 MNIST 分类器](#训练一个-mnist-分类器)。
+- **预训练一个小 GPT。** 一个 624,081 个参数的字符级 GPT,在 256 万字符的柏拉图和亚里士多德上训练 3,000 步,用 101.3 秒,验证集 loss 1.2218 nat;只看前 3 个字符的计数表是 1.5704。见[预训练一个小 GPT](#预训练一个小-gpt)。
+- **环境也在 GPU 上的强化学习。** 4,096 个 CartPole 环境在 GPU 上并行仿真,策略网络用 REINFORCE 学。种子 0 时,第 30 次更新平均每局步数首次超过 475(Gymnasium 给 CartPole-v1 登记的奖励门槛);60 次更新约一分钟,之后每步取概率最大的动作,在 4,096 局全新的测试里全部撑满 500 步;种子 1、2 分别在第 39、36 次更新过 475。见[强化学习](#强化学习4096-个-cartpole-环境)。
+- **自己写 kernel,** 用 Metal Shading Language 写,或者用一小块 CUDA C++ 子集写、由垫片翻成 MSL。见[写一个 kernel](#写一个-kernelsaxpy) 和[用 CUDA C++ 写 kernel](#用-cuda-c-写-kernel方言垫片)。
+- **矩阵乘最高 32,581 GFLOP/s。** 同一个矩阵乘写成八种,从最朴素的 1,107 GFLOP/s 到 Metal 4 的 `matmul2d` 在半精度输入上的 32,581(N = 2048,M5 Max)。最快的那一种用上了 M5 的 Neural Accelerator,这是从吞吐推断的,没有观测到。见[性能](#性能矩阵乘的八种写法)。
 
-- **是什么。** 约 2,400 行 Python 和 Metal Shading Language(MSL,写 Metal kernel 用的语言,基于 C++),含注释,不含测试、示例和基准测试。每一层只做到训练一个两层网络所需的程度,代码是写来从上往下读的。
-- **不是什么。** 它不是兼容层。想让现成的 CUDA 代码在 Mac 上跑,去看 [CuMetal](https://github.com/Lulzx/cuda-metal)(把受支持的 CUDA C++ 和 PTX 编译成 Metal kernel)和 [mvcc](https://github.com/doximity/mvcc)(一个兼容 nvcc 的编译器,加一套建在 Metal 4 上的 CUDA 运行时)。第四课的垫片只翻译一小块刻意划定的 CUDA 子集,目的是说明两边的差距有多薄,不是拿来跑真实程序。
-- **名字。** *Open* 的意思是「打开来看」,像拆开一台机器看里面的零件:四层每层只做极小的一片,但这一片从上到下是通的。它不是「开源版 CUDA」的意思。Python 包名是 `opencuda`。
-- **商标。** CUDA 是 NVIDIA Corporation 的商标,名字里用它只是为了说明这个项目教的是什么。本项目和 NVIDIA、Apple 都没有关系,也没有得到它们的认可。
+## 它是什么,不能做什么
 
-## 四层是什么(大白话版)
+它是 Apple Silicon 上的一套开源 GPU 计算栈,按 CUDA 的层次组织,带着在 GPU 上预训练小模型和做强化学习所需的东西。它是从头写的独立实现:和 NVIDIA 的 CUDA 没有共用代码,不能运行现成的 CUDA 二进制。
 
-GPU 程序分两部分:一部分在 GPU 上跑,另一部分在 CPU 上跑、指挥 GPU 干活。CUDA 的技术栈分四层。本仓库每层各做一个小版本,每一层只调用紧挨着的下一层。
-
-| 层 | 大白话 | CUDA 里叫什么 | 本仓库里是 |
-|:--|:--|:--|:--|
-| **1 kernel** | 在 GPU 上跑的函数。GPU 一次启动成千上万份拷贝,每一份叫一个*线程*,线程按自己的编号挑出自己负责的那个元素。 | CUDA C++ 里的 `__global__` 函数 | `opencuda/layer1_kernels/*.metal`,以及 CUDA 方言垫片 `opencuda/layer1_cuda_dialect.py`(第四课) |
-| **2 运行时** | CPU 这边的几个调用:申请 GPU 内存、把数据拷进拷出、发射 kernel、等它跑完。 | libcudart:`cudaMalloc`、`cudaMemcpy`、`kernel<<<grid, block>>>(...)`、`cudaDeviceSynchronize` | `opencuda/layer2_runtime.py` |
-| **3 库** | 用 kernel 搭好的现成运算,上面几层不用再想线程的事:矩阵乘、加法、ReLU、求和、softmax 交叉熵。 | cuBLAS(线性代数)、cuDNN(神经网络算子) | `opencuda/layer3_blas.py` |
-| **4 框架** | 会记住自己是怎么算出来的 Tensor,所以 `loss.backward()` 能找到每个梯度;上面再加网络层和优化器。 | PyTorch | `opencuda/layer4_autograd.py`、`opencuda/layer4_nn.py` |
-
-`opencuda/_metal.py` 是管道代码,不算一层:只有它直接碰 Objective-C(通过 pyobjc-core),替别的文件够到 Metal API。
-
-下文会用到的几个词:
-
-- **线程、block、grid。** 发射一次 kernel 会启动一个 *grid*,grid 由若干 *block* 组成。block 是一组线程,组内可以共用一块很快的片上内存,也可以互相等待。Metal 把 block 叫 *threadgroup*。
-- **warp、SIMD-group。** block 里一起执行指令的 32 个线程。CUDA 叫 warp,Metal 叫 SIMD-group。测试用的 M5 Max 上也是 32 个。
-- **全局内存、共享内存。** 全局内存是每个线程都能访问的大块 GPU 内存(Metal 里是 `device` 地址空间)。共享内存是每个 block 独有的一小块片上内存(Metal 里是 `threadgroup`)。Apple 芯片上 CPU 和 GPU 用同一块物理内存(*统一内存*),所以「把数据拷到 GPU」只是一次普通的内存拷贝。
-
-代码守的几条规矩:
-
-- 每一层只调下一层:4 → 3 → 2 → 1。
-- 计算路径上不用 MLX、MPS(Metal Performance Shaders)、Accelerate、PyTorch。numpy 只在 CPU 上装数据,以及在测试里当参照。
-- 全程 float32,因为 Apple GPU 没有 64 位浮点。输入是 float64 时会报错并说明原因。
+- **是什么。** 用 Metal Shading Language(MSL,写 Metal kernel 用的语言,基于 C++)写的 kernel、建在 Metal API 上的运行时、几个运算库,以及带 autograd、网络层和优化器的框架;在这之上,是一个小 GPT,和一个在 GPU 上跑的、给强化学习用的 CartPole 环境。含注释,不含测试、示例和基准测试,核心四层约 2,400 行 Python 和 MSL,GPT 部分约 700 行,强化学习部分约 570 行。这些足够在 GPU 上端到端训练三个模型:MNIST 上的两层网络、一个小 GPT 和一个 CartPole 策略。每个 kernel 文件都把等价的 CUDA 写法放在 Metal 代码旁边,运行时的每个函数都写明它对应 CUDA 的哪个调用,所以懂 CUDA 的人读起来很顺;代码是写来从上往下读的。
+- **不能做什么。** 它不能运行现成的 CUDA 程序:既不能跑 CUDA 二进制,也不能跑没改过的 CUDA 项目(比如 PyTorch 的 CUDA 后端)。CUDA 方言垫片只翻译一小块刻意划定的 CUDA C++ 子集,目的是说明两边的差距有多薄,不是拿来跑真实程序。想让现成的 CUDA 代码在 Mac 上跑,去看 [CuMetal](https://github.com/Lulzx/cuda-metal)(把受支持的 CUDA C++ 和 PTX 编译成 Metal kernel)和 [mvcc](https://github.com/doximity/mvcc)(一个兼容 nvcc 的编译器,加一套建在 Metal 4 上的 CUDA 运行时)。Open CUDA 也是有意做小的:运算只有一小撮,只有 float32,只用一块 GPU。
+- **名字。** *Open* 就是开源(open source):从 kernel 往上的整套东西都在这个仓库里,MIT 许可证。Python 包名是 `opencuda`。
+- **商标。** CUDA 是 NVIDIA Corporation 的商标,名字里用它只是为了说明这个项目对照的是哪一套技术栈。本项目和 NVIDIA、Apple 都没有关系,也没有得到它们的认可。
 
 ## 快速开始
 
-需要一台 Mac、装了 numpy 和 pyobjc-core 的 Python,第二课还要 MNIST 数据。所有东西都只在一台机器上测过,所以除了 Metal 4 那一条,下面写的是测过什么,不是已知的最低要求。
+需要一台 Mac、装了 numpy 和 pyobjc-core 的 Python;MNIST 示例还要 MNIST 数据,GPT 还要一份用来训练的文本(可以不给:不给时用本机的 zsh 手册)。所有东西都只在一台机器上测过,所以除了 Metal 4 那一条,下面写的是测过什么,不是已知的最低要求。
 
 - **Mac。** 只在一台 Apple 芯片的 Mac 上测过:M5 Max(`Mac17,14`)、macOS 27.2.1。别的 Mac 没试过。
-- **阶梯的最后两级要 Metal 4。** 第三课的第 6、7 级按 Metal Shading Language 4.0 编译,要 macOS 26.0 或更新:[Apple 的文档](https://developer.apple.com/documentation/metal/mtllanguageversion/version4_0)写的是从 macOS 26.0 起才有,macOS SDK 的头文件 `MTLLibrary.h` 也把 `MTLLanguageVersion4_0` 标成 `API_AVAILABLE(macos(26.0))`。更老的系统没测过。
+- **最快的两种矩阵乘要 Metal 4。** [矩阵乘基准测试](#性能矩阵乘的八种写法)的第 6、7 级按 Metal Shading Language 4.0 编译,要 macOS 26.0 或更新:[Apple 的文档](https://developer.apple.com/documentation/metal/mtllanguageversion/version4_0)写的是从 macOS 26.0 起才有,macOS SDK 的头文件 `MTLLibrary.h` 也把 `MTLLanguageVersion4_0` 标成 `API_AVAILABLE(macos(26.0))`。更老的系统没测过。
 - **Python 3.9。** 用 3.9.13 测试;代码按 3.9 兼容来写。更新的 Python 没测过。
-- **包。** numpy(测试用的是 2.0.2)和 pyobjc-core(测试用的是 11.1,即 `import objc`)。不需要 `pyobjc-framework-Metal` 的 Metal 绑定:`_metal.py` 自己加载 Metal.framework。跑测试要 pytest。MLX 可选:有一个测试拿它当第二份梯度参照,没装就跳过;基准测试能 import 到它时会多画一条 MLX 参照线。
+- **包。** numpy(测试用的是 2.0.2)和 pyobjc-core(测试用的是 11.1,即 `import objc`)。不需要 `pyobjc-framework-Metal` 的 Metal 绑定:`_metal.py` 自己加载 Metal.framework。跑测试要 pytest。MLX 可选:拿它当参照的测试,没装就跳过(MNIST 网络的梯度一个;GPT 好几个,其中包括整个模型那一项;强化学习两个,其中包括整个一次更新那一项);基准测试能 import 到它时会多画一条 MLX 参照线。
 
 ```sh
 python3 -m pip install numpy pyobjc-core pytest
+python3 -m pytest tests -q
 ```
 
 `_metal.py` 手工登记了哪些 Metal 方法返回的对象已经 retain 过,这份登记是照 pyobjc-core 11.1 写的。升级 pyobjc-core 之后,先跑内存泄漏测试:
@@ -76,19 +63,24 @@ python3 -m pip install numpy pyobjc-core pytest
 python3 -m pytest tests/test_runtime.py -q -k test_malloc_free_does_not_leak
 ```
 
-然后是四课和测试:
+### 跑示例
 
-```sh
-python3 examples/01_saxpy.py
-python3 -I examples/02_mnist_mlp.py
-python3 bench/matmul_ladder.py --quick
-python3 examples/04_cuda_dialect.py
-python3 -m pytest tests -q
-```
+用时都是在上面那台 M5 Max 上测的。
 
-没有 `examples/03`:第三课是 `bench/matmul_ladder.py`。`--quick` 会写 `bench/results/matmul_ladder_quick.json`,替换仓库里的那一份;阶梯图不用这个文件。
+| 示例 | 命令 | 用时 | 得到什么 |
+|:--|:--|:--|:--|
+| [写一个 kernel:SAXPY](#写一个-kernelsaxpy) | `python3 examples/saxpy.py` | 约 0.2 秒 | 对一百万个 float 算 `y = a·x + y`,和 numpy 对拍 |
+| [训练一个 MNIST 分类器](#训练一个-mnist-分类器) | `python3 -I examples/mnist_mlp.py` | 训练约 1 秒 | 1 个 epoch 后测试集准确率 96.12% |
+| [预训练一个小 GPT](#预训练一个小-gpt) | `python3 -I examples/tiny_gpt.py --text data/philosophy.txt` | 训练 101.3 秒 | 验证集 loss 1.2218 nat,外加生成的 500 个字符 |
+| [强化学习](#强化学习4096-个-cartpole-环境) | `python3 -I examples/cartpole.py` | 约一分钟 | 一个能把 CartPole 撑满 500 步的策略 |
+| [用 CUDA C++ 写 kernel](#用-cuda-c-写-kernel方言垫片) | `python3 examples/cuda_dialect.py` | 约 0.2 秒 | CUDA 逐行翻成 MSL,运行,再和手写的 MSL 比 |
+| [画 Mandelbrot 集](#画-mandelbrot-集) | `python3 -B examples/mandelbrot.py` | 不到 1 秒 | `examples/out/` 里两张 1920×1280 的 PNG |
+| [造词模型](#造词模型) | `python3 -B examples/words.py` | 约 1 分钟 | 造出来的 30 个词 |
+| [矩阵乘基准测试](#性能矩阵乘的八种写法) | `python3 bench/matmul_ladder.py --quick` | 几秒钟 | 八种写法在 N = 256 到 1024 时的 GFLOP/s |
 
-### 第二课要的 MNIST
+`-I`(隔离模式)的解释见 [MNIST 数据](#mnist-数据);`-B` 只是让 Python 不写 `.pyc` 文件。`examples/out/` 不进 git。
+
+### MNIST 数据
 
 把 MNIST 的四个文件放进 `data/mnist/`(`data/` 不进 git)。来源是 PyTorch 的 torchvision 用的镜像:
 
@@ -103,16 +95,66 @@ python3 -m pytest tests -q
 md5 data/mnist/*.gz
 ```
 
-**第二课为什么加 `-I`。** 这些文件是从网上下载的。`-I`(隔离模式)让 Python 启动时不把脚本所在的目录放进 import 路径、不理会 `PYTHON*` 环境变量、不加载用户级 site-packages。这样读下载文件的那个进程能 import 的只剩标准库、装好的包,以及脚本为了找到 `opencuda` 自己加进去的仓库根目录。读文件的代码本身只用 `gzip` 和 `np.frombuffer`:不用 pickle,没有能执行代码的环节。副作用一个:用 `pip install --user` 装的包,加了 `-I` 就找不到。
+**MNIST 示例为什么加 `-I`。** 这些文件是从网上下载的。`-I`(隔离模式)让 Python 启动时不把脚本所在的目录放进 import 路径、不理会 `PYTHON*` 环境变量、不加载用户级 site-packages。这样读下载文件的那个进程能 import 的只剩标准库、装好的包,以及脚本为了找到 `opencuda` 自己加进去的仓库根目录。读文件的代码本身只用 `gzip` 和 `np.frombuffer`:不用 pickle,没有能执行代码的环节。副作用一个:用 `pip install --user` 装的包,加了 `-I` 就找不到。
 
-## 第一课 · SAXPY:一个 kernel,一次发射
+### GPT 用的文本
 
-SAXPY 对一百万个 float 算 `y = a·x + y`。读完这一课,你会知道一个 kernel 用 CUDA 和 MSL 各写成什么样、每个线程怎么找到自己的元素、运行时的几个基本调用各干什么。
+仓库里不带训练用的文本。有两条路:
 
-先读 `opencuda/layer1_kernels/saxpy.metal`,再从头到尾读 `examples/01_saxpy.py`。脚本的每一步旁边都用注释写了 CUDA 版本。
+- **离线。** 不给 `--text`,直接运行 `examples/tiny_gpt.py`。它先找 `data/tinyshakespeare.txt`;找不到,就把本机的 zsh 手册(`man zshall | col -b`)存成 `data/zsh_manual.txt`,拿它来训练。
+- **复现下面 GPT 的数字。** 从 MIT 的 [Internet Classics Archive](https://classics.mit.edu/) 下载柏拉图和亚里士多德的五个公版英译本,再用 `examples/prepare_philosophy.py` 整理:
+
+```sh
+mkdir -p data/philosophy_raw
+curl -L -o data/philosophy_raw/plato_republic.txt https://classics.mit.edu/Plato/republic.mb.txt
+curl -L -o data/philosophy_raw/plato_laws.txt https://classics.mit.edu/Plato/laws.mb.txt
+curl -L -o data/philosophy_raw/aristotle_nicomachaen.txt https://classics.mit.edu/Aristotle/nicomachaen.mb.txt
+curl -L -o data/philosophy_raw/aristotle_metaphysics.txt https://classics.mit.edu/Aristotle/metaphysics.mb.txt
+curl -L -o data/philosophy_raw/aristotle_poetics.txt https://classics.mit.edu/Aristotle/poetics.mb.txt
+python3 -I examples/prepare_philosophy.py data/philosophy_raw data/philosophy.txt
+python3 -I examples/tiny_gpt.py --text data/philosophy.txt
+```
+
+- **得到什么。** 2026-12-03 时,五个文件依次是 680,821、764,021、467,402、619,107、82,726 字节。整理后的文本有 2,563,790 个字符,其中不同的字符 81 种。
+- **整理脚本做了什么。** 去掉网站加的页眉和末尾的版权声明,以及《理想国》前面译者 Jowett 自己写的导言,只留作品正文;去掉卷与卷之间的横线,把连续的空行压成一个。然后先放每部作品的前 90%,再放每部作品的最后 10%。`tiny_gpt.py` 把文件最后 10% 留作验证集,所以验证集大致是五部作品各自的最后 10%,而不是只落在最后一部作品的结尾。
+- **译者和版权。** 《理想国》《法律篇》是 Jowett 译的,《尼各马可伦理学》《形而上学》是 W. D. Ross 译的,《诗学》是 S. H. Butcher 译的。五个译本都是 1908 年或更早出版的,在美国属于公有领域。网站对自己的排版声明了版权,所以这份文本不进仓库(`data/` 不进 git)。
+- **为什么又加 `-I`。** 两个脚本读的都是下载来的文件,原因和 MNIST 示例一样。
+
+## 架构
+
+### 四层
+
+GPU 程序分两部分:一部分在 GPU 上跑,另一部分在 CPU 上跑、指挥 GPU 干活。CUDA 的技术栈分四层。本仓库每层都自己写了一版,每一层只调用紧挨着的下一层。GPT 和强化学习两部分是单独的文件,建在同样的四层上。
+
+| 层 | 大白话 | CUDA 里叫什么 | 本仓库里是 |
+|:--|:--|:--|:--|
+| **1 kernel** | 在 GPU 上跑的函数。GPU 一次启动成千上万份拷贝,每一份叫一个*线程*,线程按自己的编号挑出自己负责的那个元素。 | CUDA C++ 里的 `__global__` 函数 | `opencuda/layer1_kernels/*.metal`(18 个文件),以及 CUDA 方言垫片 `opencuda/layer1_cuda_dialect.py` |
+| **2 运行时** | CPU 这边的几个调用:申请 GPU 内存、把数据拷进拷出、发射 kernel、等它跑完。 | libcudart:`cudaMalloc`、`cudaMemcpy`、`kernel<<<grid, block>>>(...)`、`cudaDeviceSynchronize` | `opencuda/layer2_runtime.py` |
+| **3 库** | 用 kernel 搭好的现成运算,上面几层不用再想线程的事:矩阵乘、加法、ReLU、求和、softmax 交叉熵;GPT 还有批量矩阵乘、因果 softmax、LayerNorm 和 AdamW 的一步更新;强化学习还有 CartPole 走一步、按策略抽动作、算回报和带权交叉熵。 | cuBLAS(线性代数)、cuDNN(神经网络算子) | `opencuda/layer3_blas.py`;GPT:`opencuda/layer3_transformer.py`;强化学习:`opencuda/layer3_rl.py` |
+| **4 框架** | 会记住自己是怎么算出来的 Tensor,所以 `loss.backward()` 能找到每个梯度;上面再加网络层和优化器。 | PyTorch | `opencuda/layer4_autograd.py`、`opencuda/layer4_nn.py`;GPT:`opencuda/layer4_transformer.py`;强化学习:`opencuda/layer4_rl.py` |
+
+`opencuda/_metal.py` 是管道代码,不算一层:只有它直接碰 Objective-C(通过 pyobjc-core),替别的文件够到 Metal API。
+
+下文会用到的几个词:
+
+- **线程、block、grid。** 发射一次 kernel 会启动一个 *grid*,grid 由若干 *block* 组成。block 是一组线程,组内可以共用一块很快的片上内存,也可以互相等待。Metal 把 block 叫 *threadgroup*。
+- **warp、SIMD-group。** block 里一起执行指令的 32 个线程。CUDA 叫 warp,Metal 叫 SIMD-group。测试用的 M5 Max 上也是 32 个。
+- **全局内存、共享内存。** 全局内存是每个线程都能访问的大块 GPU 内存(Metal 里是 `device` 地址空间)。共享内存是每个 block 独有的一小块片上内存(Metal 里是 `threadgroup`)。Apple 芯片上 CPU 和 GPU 用同一块物理内存(*统一内存*),所以「把数据拷到 GPU」只是一次普通的内存拷贝。
+
+### 代码守的规矩
+
+- 每一层只调下一层:4 → 3 → 2 → 1。
+- 计算路径上不用 MLX、MPS(Metal Performance Shaders)、Accelerate、PyTorch。numpy 只在 CPU 上装数据,以及在测试里当参照;GPT 示例里它还算计数表参照,并从 GPU 返回的打分里抽出生成的每个字符,强化学习示例里它生成要拷上 GPU 的随机数。
+- 全程 float32,因为 Apple GPU 没有 64 位浮点。输入是 float64 时会报错并说明原因。
+
+## 示例
+
+### 写一个 kernel:SAXPY
+
+SAXPY 用一个 kernel、一次发射,对一百万个 float 算 `y = a·x + y`。kernel 在 `opencuda/layer1_kernels/saxpy.metal`;`examples/saxpy.py` 的每一步旁边都用注释写了 CUDA 版本。
 
 <table>
-<tr><th>CUDA(<code>examples/04_cuda_dialect.py</code>)</th><th>MSL(<code>opencuda/layer1_kernels/saxpy.metal</code>)</th></tr>
+<tr><th>CUDA(<code>examples/cuda_dialect.py</code>)</th><th>MSL(<code>opencuda/layer1_kernels/saxpy.metal</code>)</th></tr>
 <tr><td valign="top">
 
 ```cpp
@@ -134,7 +176,7 @@ kernel void saxpy(constant uint&      n         [[buffer(0)]],
                   uint                block_dim [[threads_per_threadgroup]],         // blockDim.x
                   uint                thread_idx [[thread_position_in_threadgroup]]) // threadIdx.x
 {
-    uint i = block_idx * block_dim + thread_idx;   // 就是 [[thread_position_in_grid]],下一个文件直接用它
+    uint i = block_idx * block_dim + thread_idx;   // 就是 [[thread_position_in_grid]],别的 kernel 直接用它
     if (i < n) y[i] = a * x[i] + y[i];
 }
 ```
@@ -142,15 +184,15 @@ kernel void saxpy(constant uint&      n         [[buffer(0)]],
 </td></tr>
 </table>
 
-CUDA 那一栏取自第四课的源码字符串;`saxpy.metal` 开头的注释里是同一个 kernel。两边的函数体一模一样。不同的地方,照那段注释的说明:
+CUDA 那一栏取自 `examples/cuda_dialect.py` 里的源码字符串;`saxpy.metal` 开头的注释里是同一个 kernel。两边的函数体一模一样。不同的地方,照那段注释的说明:
 
 1. `__global__` 换成 `kernel`。
 2. 每个指针都要写明地址空间。`device` 就是 CUDA 的全局内存。`n`、`a` 这类标量写成 `constant` 引用,CPU 这边用 `setBytes` 把值抄进去。每个参数有一个编号的槽位 `[[buffer(i)]]`,CPU 按槽位绑定参数。
-3. `threadIdx`、`blockIdx`、`blockDim` 不是全局变量,而是带属性的参数,用到哪个才声明哪个。算下标那一行的注释说,`block_idx * block_dim + thread_idx` 在 MSL 里有现成的属性 `[[thread_position_in_grid]]`,后面的 kernel 直接用它。
+3. `threadIdx`、`blockIdx`、`blockDim` 不是全局变量,而是带属性的参数,用到哪个才声明哪个。算下标那一行的注释说,`block_idx * block_dim + thread_idx` 在 MSL 里有现成的属性 `[[thread_position_in_grid]]`,别的 kernel 直接用它。
 
 `if (i < n)` 是因为 grid 按整块向上取整:最后一个 block 可能有线程落在数组末尾之外,它们什么都不做。
 
-CPU 这边的发射(`examples/01_saxpy.py`):
+CPU 这边的发射(`examples/saxpy.py`):
 
 ```python
 #    CUDA: saxpy<<<(n + 255) / 256, 256>>>(n, a, d_x, d_y);
@@ -183,22 +225,22 @@ GPU 耗时:0.166 ms
 对拍通过
 ```
 
-GPU 耗时每次都不一样:只发射了一次,GPU 可能还没升频。正经的计时在第三课。和 numpy 的误差正好是 0,原因值得一说:GPU 编译器可以把 `a * x[i] + y[i]` 融合成一次 FMA(fused multiply-add,乘和加做完只舍入一次),numpy 则是乘完舍入一次、加完再舍入一次。这里 `a` 是 2,乘 2 不产生舍入,两种算法的结果逐位相同。把 `a` 换成 1.7,误差就在 1e-7 左右。
+GPU 耗时每次都不一样:只发射了一次,GPU 可能还没升频。正经的计时见[矩阵乘基准测试](#性能矩阵乘的八种写法)。和 numpy 的误差正好是 0,原因值得一说:GPU 编译器可以把 `a * x[i] + y[i]` 融合成一次 FMA(fused multiply-add,乘和加做完只舍入一次),numpy 则是乘完舍入一次、加完再舍入一次。这里 `a` 是 2,乘 2 不产生舍入,两种算法的结果逐位相同。把 `a` 换成 1.7,误差就在 1e-7 左右。
 
-这一层和 CUDA 不一样的地方(每一条都写在 `layer2_runtime.py` 的 docstring 里):
+运行时这一层和 CUDA 不一样的地方(每一条都写在 `layer2_runtime.py` 的 docstring 里):
 
 - **统一内存。** `memcpy_htod` 只是统一内存里的一次普通拷贝,不走 PCIe(CPU 和独立显卡之间的总线)。它照样先等之前的 kernel 跑完,和 `cudaMemcpy` 在默认 stream 上的行为一样(stream 是 CUDA 里按顺序执行的一条 GPU 任务队列)。
 - **先录再交。** CUDA 一句 `<<<>>>` 就进了 stream。Metal 要从 queue 拿一个 command buffer,把 pipeline、buffer、threadgroup 个数录进去,再 commit。本仓库每次发射用一个 command buffer,里面只有一次 dispatch。
 - **顺序。** CUDA 同一个 stream 里的操作一个接一个执行。Metal 的 queue 只保证 command buffer 按 commit 的顺序*开始*。后一个 kernel 能读到前一个写完的结果,靠的是 buffer 上的 hazard tracking:Metal 记下哪个命令要写哪块 buffer,后面用到这块 buffer 的命令要等它写完才跑。所以结果和 CUDA 一样,但互不相干的几次发射在计时上可能重叠。
 - **报错。** `rt.synchronize()` 报出出错的 kernel 之后就清账。CUDA 里非法访存这类错是 sticky 的:之后所有 CUDA 调用都返回同一个错,只能重启进程。
-- **浮点。** Metal 默认按 fast math 编译,允许编译器为了快而不守 IEEE 754 的规矩。本仓库改成 safe 模式加精确版数学函数,向 nvcc 的默认看齐。这样也不能保证和 nvcc 编出来的结果逐位相同,原因不止一处:两边的编译器可能把不同的乘加融合成 FMA;数学函数的误差上限不同(以 ULP 计,即最后一位上的单位);非规格化数(最贴近 0 的那些极小的数)和舍入方式的规定也不同,比如 Metal Shading Language 规范允许把非规格化数冲成 0。第四课的垫片在 docstring 的「已知不保证」里列了这几条。
+- **浮点。** Metal 默认按 fast math 编译,允许编译器为了快而不守 IEEE 754 的规矩。本仓库改成 safe 模式加精确版数学函数,向 nvcc 的默认看齐。这样也不能保证和 nvcc 编出来的结果逐位相同,原因不止一处:两边的编译器可能把不同的乘加融合成 FMA;数学函数的误差上限不同(以 ULP 计,即最后一位上的单位);非规格化数(最贴近 0 的那些极小的数)和舍入方式的规定也不同,比如 Metal Shading Language 规范允许把非规格化数冲成 0。CUDA 方言垫片在 docstring 的「已知不保证」里列了这几条。
 
-## 第二课 · MNIST:一个训练步怎样穿过四层
+### 训练一个 MNIST 分类器
 
-一个 784 → 128 → 10 的网络学认手写数字,前向、反向、参数更新全在 GPU 上。读完这一课,你会知道一个训练步里每一层各干了什么,以及 autograd 到底在做什么。
+一个 784 → 128 → 10 的网络学认手写数字,前向、反向、参数更新全在 GPU 上。这一节讲一个训练步里每一层各干了什么,以及 autograd 到底在做什么。
 
 ```sh
-python3 -I examples/02_mnist_mlp.py
+python3 -I examples/mnist_mlp.py
 ```
 
 ```text
@@ -207,11 +249,11 @@ epoch 1:平均 loss 0.2636,训练 1.0 秒(60363 样本/秒)
 测试集准确率:96.12%(9612 / 10000)
 ```
 
-- **结果。** 在 M5 Max 上 1 个 epoch 训练约 1 秒,测试集准确率 96.12%。秒数每次略有不同。
+- **结果。** 在 M5 Max 上 1 个 epoch(把训练集完整过一遍)训练约 1 秒,测试集准确率 96.12%。秒数每次略有不同。
 - **输入的标准化。** 输入做了和 [PyTorch 官方 MNIST 示例](https://github.com/pytorch/examples/blob/main/mnist/main.py)相同的标准化 `Normalize((0.1307,), (0.3081,))`:减去训练集像素的均值,再除以标准差。只除以 255、不做这一步时,同样的运行是 92.86%。说清楚先后:这一步是看到 92.86% 之后才加的。
 - **参数。** `--epochs`(默认 1)、`--limit N`(只用前 N 个训练样本)、`--lr`(默认 0.1)、`--data`(默认 `data/mnist`)。
 
-训练循环读起来几乎就是 PyTorch。左边每一行都出自 `examples/02_mnist_mlp.py`,右边是文件里写在它旁边的 PyTorch 写法:
+训练循环读起来几乎就是 PyTorch。左边每一行都出自 `examples/mnist_mlp.py`,右边是文件里写在它旁边的 PyTorch 写法:
 
 | 步骤 | 本仓库 | PyTorch |
 |:--|:--|:--|
@@ -241,11 +283,379 @@ epoch 1:平均 loss 0.2636,训练 1.0 秒(60363 样本/秒)
 - **`Linear` 的权重按 `[in, out]` 存**,是 PyTorch `[out, in]` 的转置,前向直接算 `x @ W`。
 - **标签是 `uint32`**(PyTorch 用 int64)。标签越界时 loss 是 NaN,这一行的梯度也是 NaN。
 
-## 第三课 · 矩阵乘的性能阶梯
+### 预训练一个小 GPT
 
-同一个矩阵乘写成八种,在 M5 Max 上 N = 2048 时从 1,107 GFLOP/s(第 1 级)涨到 32,581(第 7 级)。读完这一课,你会知道哪些想法让 GPU kernel 变快,以及 CUDA 圈的哪些经验在 Apple GPU 上管用、哪些不管用。
+一个字符级的 GPT 学着一个字符一个字符地往下续写英文。这里的 GPT 指 GPT-2 那种只有解码器的 transformer,缩小了很多倍:模型读进一段文字,在每个位置上给「下一个字符可能是什么」打分。和 MNIST 分类器一样,前向、反向、参数更新全在 GPU 上,一路穿过同样的四层。这一节讲 transformer 比 MNIST 网络多要哪些运算、注意力怎样拆成几个普通的 kernel,以及 AdamW 在 GPU 上做了什么。
 
-**GFLOP/s** 是每秒十亿次浮点运算。两个 N×N 矩阵相乘要做 N³ 次乘加,一次乘加算两次运算,所以 GFLOP/s = 2·N³ ÷ 时间。每一级只比上一级多一个想法。第 0 到 4 级照 siboehm 的 [*How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance*](https://siboehm.com/articles/22/CUDA-MMM) 的顺序(他的 kernel 1 到 5);第 5 到 7 级用的是 Apple 自己的矩阵函数和矩阵库,他的文章里没有。每一级的讲解和等价的 CUDA 写法在各自的 `opencuda/layer1_kernels/matmul_*.metal` 开头,各级登记在 `opencuda/layer3_blas.py` 的 `MATMUL_BACKENDS` 里。训练仍然用第 1 级。
+```sh
+python3 -I examples/tiny_gpt.py --text data/philosophy.txt
+```
+
+`data/philosophy.txt` 怎么来,见 [GPT 用的文本](#gpt-用的文本)。代码在 `examples/tiny_gpt.py`(训练脚本)、`opencuda/layer4_transformer.py`(模型)、`opencuda/layer3_transformer.py`(它底下的库函数),以及三个 kernel 文件 `attention.metal`、`layernorm.metal`、`adamw.metal`,每个 kernel 的讲解在这些文件的开头。
+
+这一节会用到的几个词:
+
+- **字符级。** 模型的词表就是文本里出现过的字符,这份语料是 81 个。每个字符在模型眼里是 0 到 80 的一个编号,模型对下一个字符输出 81 个打分(*logits*)。
+- **loss 的单位 nat。** loss 是下一个字符的交叉熵,用自然对数算,所以单位是 nat。在 81 个字符里均匀乱猜是 ln 81 = 4.3944。越低越好。
+- **注意力。** 每个位置把它前面各个位置的信息加权平均起来,权重是从数据里算出来的。*因果*是说一个位置只看得到自己和更早的位置,所以模型偷看不到它要猜的那个字符。*头*是并排做的几份互不相干的注意力,每份只管向量的一段。
+- **LayerNorm。** 把每个位置的向量缩放成均值 0、方差 1,再乘上学出来的 γ、加上学出来的 β。
+- **AdamW。** 一种优化器:每个参数记两个滑动平均(梯度的,和梯度平方的),用它们调整每一步的步长,并且每一步把权重缩小一点(*weight decay*,权重衰减)。公式在 `adamw.metal` 开头。
+
+#### 模型和训练循环
+
+默认配置:上下文 64 个字符、宽度 128、4 个头、3 层,每层里的 MLP 宽 512,参数 624,081 个。batch 64。AdamW,学习率峰值 0.003:前 100 步线性升温,之后按余弦降到峰值的十分之一;weight decay 0.01。训练 3,000 步。
+
+左边每一行都出自 `examples/tiny_gpt.py`,右边是 PyTorch 的等价写法,文件里有注释的就照注释:
+
+| 步骤 | 本仓库 | PyTorch |
+|:--|:--|:--|
+| 模型 | `model = GPT(V, T, width=args.width, heads=args.heads, layers=args.layers, seed=0)` | `model = GPT(...).to("cuda")` |
+| 优化器 | `opt = AdamW(model.parameters(), lr=args.lr)` | `opt = torch.optim.AdamW(model.parameters(), lr=...)` |
+| 前向 | `loss = cross_entropy(model(x), Tensor.from_numpy(y))` | `F.cross_entropy(model(x).view(-1, V), y.view(-1))` |
+| 反向 | `loss.backward()` | `opt.zero_grad(); loss.backward()` |
+| 更新 | `opt.step()` | `opt.step()` |
+| 下一个字符 | `logits = model(np.array([ids[-T:]])).numpy()[-1].astype(np.float64) / args.temperature`,再在主机上用 numpy 做 softmax、抽样 | `logits = model(idx)[:, -1, :] / temperature`;`idx_next = torch.multinomial(F.softmax(logits, -1), 1)` |
+
+模型本身,`layer4_transformer.py` 里的 `GPT.__call__`:
+
+```python
+x = one_hot(idx, self.vocab) @ self.token_table             # [B·T × C]
+x = add_position(x, self.position_table, batch)
+for block in self.blocks:
+    x = block(x, batch)
+return self.head(self.ln_f(x))
+```
+
+每个块是 pre-LN,和 GPT-2 一样:先 `x = x + 注意力(LN1(x))`,再 `x = x + MLP(LN2(x))`,MLP 是 Linear(C, 4C) → ReLU → Linear(4C, C)。
+
+- **参数。** `--text`、`--steps`(默认 3000)、`--lr`(峰值,默认 3e-3)、`--batch`、`--context`、`--width`、`--heads`、`--layers`、`--eval-every`(默认 500)、`--chars`(最后生成多少个字符,默认 500)、`--temperature`(默认 0.8)。
+- **验证集怎么切。** 文本的前 90% 训练、后 10% 验证,按连续的一段切,不打乱。
+
+#### 注意力拆成普通的 kernel
+
+PyTorch 一句 `F.scaled_dot_product_attention(q, k, v, is_causal=True)` 就做完多头因果注意力。这里拆开写(`layer4_transformer.py` 里的 `Block.attention`):
+
+```python
+q, k, v = (split_heads(f(h), batch, self.heads) for f in (self.query, self.key, self.value))
+scores = bmm(q, k, transpose_b=True)                       # (B·H, T, T)
+weights = causal_softmax(scores, 1.0 / math.sqrt(q.shape[2]))
+return self.proj(merge_heads(bmm(weights, v), batch))      # (B·H, T, D) → [B·T × C]
+```
+
+激活一律是二维的 `[B·T × C]`:B 个序列,每个 T 个位置,每个位置 C 个数。只有在注意力内部才是 `(B·H, T, D)`,每个序列的每个头一组,D = C / H。一步一步看:
+
+1. 三个 `Linear`(和 MNIST 网络用的是同样的矩阵乘和加 bias 的 kernel)算出 query q、key k、value v。
+2. `split_heads` 用 `permute0213` kernel 把 `[B][T][H][D]` 排成 `[B][H][T][D]`,即交换四维里中间的两维。
+3. `bmm(q, k, transpose_b=True)` 一次发射就把 B·H 组的 T×T 打分表全算完。转置不复制数据:kernel 只是换个步长读 k。
+4. `causal_softmax` 把打分乘以 1/√D,把每一行变成加起来等于 1 的权重,只算到这一行自己的位置为止;其余的格子写精确的 0。
+5. `bmm(weights, v)` 按权重混合 value,`merge_heads` 用同一个 `permute0213` 把各个头并排放回去,最后一个 `Linear` 做投影。
+
+#### GPT 部分加了什么
+
+7 个 kernel,放在 3 个文件里;第 3 层、第 4 层各一个文件;这 5 个文件共 696 行。其余都和 MNIST 网络共用:`Linear` 的矩阵乘和加 bias、残差连接的 `add`、ReLU、交叉熵,以及 LayerNorm 反向要用的 `column_sum`。下表里 CUDA 和 PyTorch 的对应照抄自 kernel 文件开头和 docstring,这些对照是对着官方文档核过的。
+
+| kernel(文件) | 做什么 | 对应 |
+|:--|:--|:--|
+| `permute0213`(`attention.metal`) | 交换四维里中间的两维:`[n0][n1][n2][n3]` → `[n0][n2][n1][n3]`。拆头、并头都用它;反向就是反过来再换一次。 | PyTorch:`x.permute(0, 2, 1, 3).contiguous()`。cuBLAS 没有对应的函数。cuDNN 里最接近的是 `cudnnTransformTensor`,输入的描述符按换过的轴写步长;它从 cuDNN 9.0 起标成了 deprecated。 |
+| `bmm`(`attention.metal`) | 一批矩阵乘 `C[g] = op(A[g])·op(B[g])`,grid 的 z 坐标选第几组 g。转置靠换步长。 | `cublasSgemmStridedBatched`;PyTorch:`torch.bmm` |
+| `causal_softmax_forward`、`causal_softmax_backward`(`attention.metal`) | 按行算 softmax(scale·x),第 r 行只看前 r % T + 1 个数,其余是 0。反向直接用前向的输出,不重算。 | 前向没有一个 cuDNN 调用直接对应:`cudnnSoftmaxForward` 没有掩码,它的 alpha 乘在结果上,不缩放输入。反向对应 `cudnnSoftmaxBackward`,取 alpha = scale、beta = 0。PyTorch:`(x * scale).masked_fill(mask, float("-inf")).softmax(-1)`。 |
+| `layernorm_forward`、`layernorm_backward`(`layernorm.metal`) | 每行做 LayerNorm,ε = 1e-5。前向顺手存下每行的均值和 1/√(方差 + ε) 给反向用;反向逐格写出 dy·x̂,γ、β 的梯度要的求和交给 `column_sum`。 | PyTorch:`torch.native_layer_norm`(同样返回 (y, mean, rstd))和 aten 算子 `native_layer_norm_backward`。cuBLAS 没有对应。cuDNN 旧 API 的 `cudnnNormalizationForwardTraining` 只有逐激活、逐通道两种模式,也没有直接对应。 |
+| `adamw`(`adamw.metal`) | AdamW 的一步,原地更新,一个线程管参数的一个元素。 | `torch.optim.AdamW` 的 `step()`。cuBLAS、cuDNN 里没有优化器。 |
+
+其中两条是从文档的定义推出来的,不是文档的原话:拿 `cudnnTransformTensor` 当换轴用,以及 `cudnnSoftmaxBackward` 取 alpha = scale。
+
+第 3 层 `layer3_transformer.py` 给上面每个 kernel 配一个函数(`permute0213`、`bmm`、`causal_softmax`、`causal_softmax_backward`、`layer_norm`、`layer_norm_backward`、`adamw_step`),和 `layer3_blas.py` 一样:挑 kernel、算 grid、发射。第 4 层 `layer4_transformer.py` 在上面搭出运算、模块和优化器,名字照 PyTorch 里对应的东西起:
+
+| 本仓库 | PyTorch |
+|:--|:--|
+| `add(a, b)`,残差连接用 | `a + b` |
+| `add_position(x, table, batch)` | `x + pos_emb(torch.arange(T))` |
+| `layer_norm`、`LayerNorm` | `F.layer_norm`、`nn.LayerNorm` |
+| `split_heads`、`merge_heads` | `x.view(B, T, H, D).transpose(1, 2)`;`y.transpose(1, 2).contiguous().view(B, T, C)` |
+| `bmm(a, b)`、`bmm(a, b, transpose_b=True)` | `torch.bmm(a, b)`、`torch.bmm(a, b.transpose(1, 2))` |
+| `causal_softmax(x, scale)` | `(x * scale).masked_fill(mask, float("-inf")).softmax(-1)` |
+| `one_hot(indices, classes)` | `F.one_hot(idx, classes).float()` |
+| `Block` | 没有这个类。最接近的是 `nn.TransformerEncoderLayer(C, H, 4C, dropout=0, norm_first=True)`,前向时传因果掩码。 |
+| `GPT` | 没有这个类。结构照 GPT-2 和 nanoGPT。 |
+| `AdamW` | `torch.optim.AdamW`,默认值也一样 |
+
+#### 和 PyTorch、nanoGPT 不一样的地方
+
+- **嵌入不需要新 kernel。** PyTorch 的 `nn.Embedding` 是查表取行,反向要把每个位置的梯度加回它取的那一行。同一个字符出现多次,就有多个线程往同一行加,GPU 上要用原子加,或者先排序。这里的词嵌入是 `one_hot(idx) @ table`:前向取出的一样是那几行,反向是普通的矩阵乘,没有竞争。代价是乘法多做了词表大小那么多倍(大多是乘 0),而且 one-hot 是在主机上建的,每次前向多一个同步点。位置嵌入复用 `add_bias` kernel。只有序列长度正好等于上下文长度时,位置表才能求梯度,训练时总是这样。
+- **结构。** pre-LN;激活用 ReLU,GPT-2 用 GELU;没有 dropout;输出层不和词嵌入共享权重。
+- **AdamW 对每个参数都做权重衰减**,包括 LayerNorm 的 γ、β 和所有的 bias;nanoGPT 不给这些做衰减。PyTorch 的 `AdamW` 收到一个参数列表时,做法和这里一样。每个参数各记自己的步数,和 PyTorch 的 `state["step"]` 一样;`step()` 用完把 `.grad` 设成 `None`,和 `layer4_nn.py` 里的 `SGD` 一样。
+- **LayerNorm 的方差分两遍算**,先求均值,再求差的平方的均值。一遍算的公式(平方的均值减均值的平方)在均值比波动大得多时是两个大数相减,有效数字会抵消掉。ε 写死为 1e-5。
+
+#### GPT 的结果
+
+在 M5 Max(macOS 27.2.1)上用 `data/philosophy.txt` 测。loss 的单位是 nat,越低越好。
+
+**默认配置**(上面那条命令)。3,000 个训练步用了 101.3 秒,不含中间的评估:每秒 29.6 步,约 12.1 万个字符。在整个验证集上,每一行都是同一批字符:
+
+| 模型 | 验证集 loss |
+|:--|--:|
+| 在 81 个字符里均匀乱猜 | 4.3944 |
+| 看前 1 个字符的计数表 | 2.3496 |
+| 看前 3 个字符的计数表 | 1.5704 |
+| GPT,默认配置 | 1.2218 |
+
+计数表是从数据里学东西的最简单的模型:对每种前 1 个或前 3 个字符,数一数训练文本里它后面跟过每个字符多少次。每个计数从 1 开始,所以没有哪个字符的概率是 0。GPT 往前最多看 64 个字符。
+
+训练时,脚本每 500 步打印一次验证集里固定一段 32,768 个字符上的 loss。因为只是一段,最后一个数不等于上面的 1.2218:
+
+| 第几步 | 500 | 1,000 | 1,500 | 2,000 | 2,500 | 3,000 |
+|:--|--:|--:|--:|--:|--:|--:|
+| 那一段上的验证 loss | 1.5426 | 1.3884 | 1.3165 | 1.2836 | 1.2546 | 1.2390 |
+
+生成的文字的开头,温度 0.8(打分先除以 0.8 再做 softmax,可能性大的字符会更容易被抽中一点),原样照录:
+
+```text
+Ath. I think that obvious things, then, some things common exple, as such
+a far as we must men in accordance with all things in the case of
+them and practitics of what the greatest more individual the amount
+of the things of the form of being possession, and what is the things were
+are inflicted or choice and look the mind of the raise of learning what
+is assentical things and attacking what sort of the laws and proceed
+by position of the process of the act and again homicide themselves
+```
+
+"Ath." 是《法律篇》里雅典客人的发言标记。
+
+**大一点的配置**,`--steps 6000 --context 128 --width 192 --heads 6 --layers 4`:参数 1,835,601 个,训练 846.8 秒(每秒 7.1 步),整个验证集上的 loss 1.1311。它的窗口长 128 个字符,所以它的验证集比上面计数表用的那批字符少了最后 64 个。约 4,000 步之后开始过拟合:验证集固定那一段上的 loss 在第 4,000 步是 1.1863,到第 6,000 步升到 1.2065,训练 loss 还在降。脚本不保存中途最好的权重。它生成的一段,原样照录:
+
+```text
+To be sure.
+And if so we receive, next, too, to show in respect of the pains and
+choral songs, will be perfect that there are other questions also are
+many.
+
+(1) We suppose that he cured that when a thing potentially a substance
+or a sense is a very substance, and falsity and that which is posterior
+to its work of an element in a sense essence is a formula in number,
+i.e. in this sense cannot be a substance which examine the Forms, because
+it is both a principle; for the material of a certain kind about the
+substance.
+```
+
+说清楚这是什么:一个字符级的小模型。它学到的是拼写、句式和这些译本的文体,不懂意思;写出来的是像样的胡话。
+
+#### GPT 怎么验证的
+
+`tests/test_transformer.py`,从下往上:
+
+- GPT 的每个 kernel 和 numpy(float64)对拍:尺寸不整除 block,block 也试不是 2 的幂的,每个输出 buffer 都带哨兵尾巴。
+- 第 4 层每个新运算的输出和反向,和 MLX 对拍,参照梯度由 MLX 的 vjp(向量-雅可比积)给出。
+- 整个 GPT:loss 和每一个参数的梯度,和一份独立写的、在 float64 下算的 MLX 参照实现对拍。最大误差(相对参照里最大的值)约 1e-6。key 那个 Linear 的 bias 单独检查,因为它的梯度在数学上恒为 0:给每个 key 加上同一个数,一整行打分都加上同一个量,softmax 对此不变。这是最要紧的一项测试,没装 MLX 就跳过。
+- AdamW 走若干步和 numpy 对拍;过拟合一个小 batch;检查每个位置都看不到后面的位置、一个 batch 里的序列互不影响;短训练不漏显存。
+
+测试之外:
+
+- 一次独立复核往代码里注入了 55 个错误,测试抓到 54 个;漏掉的那一个不影响任何结果。
+- 在同一台机器上,同样的命令跑两次,loss 和生成的文字逐位相同。
+- GPT 三个 kernel 文件开头的 CUDA 写法和其他文件一样经过方言垫片的检查;也和它们一样,从没被 nvcc 编译过。
+
+#### GPT 的局限
+
+- **一个线程管一整行。** `causal_softmax` 和 LayerNorm 的 kernel 都是一个线程管一整行,`bmm` 的写法和矩阵乘基准测试的第 1 级(`naive`)一样。T = 64、C = 128 时够用;行长到上千时,该换成一行一个 block、在 block 内归约。
+- **生成时每次从头算。** 每生成一个字符,模型都要把最近的一段字符(最多上下文那么长)重新算一遍;没有缓存之前的 key 和 value。
+- **一台机器,一份文本。** GPT 的数字全来自上面那台 M5 Max 和 `data/philosophy.txt`。
+- **不存中途的权重。** 脚本只留最后的权重,所以大配置收尾时的权重,在验证集那一段上不如第 4,000 步左右的时候。
+
+### 强化学习:4,096 个 CartPole 环境
+
+一个小策略网络学着把立在小车上的杆撑住。环境、策略和训练全在 GPU 上:4,096 个 CartPole 环境并行仿真,一个 GPU 线程管一个环境,一次 rollout 中间不回主机。
+
+```sh
+python3 -I examples/cartpole.py
+```
+
+代码在 `examples/cartpole.py`(训练脚本)、`opencuda/layer4_rl.py`、`opencuda/layer3_rl.py`,以及两个 kernel 文件 `cartpole.metal`、`reinforce.metal`,物理和每个 kernel 的讲解在这两个文件的开头。
+
+这一节会用到的几个词:
+
+- **CartPole。** 小车上用铰链立着一根杆。每一步策略把小车往左或往右推一下(±10 N)。每走一步奖励 1;杆偏离竖直超过 12°、或者小车出了 ±2.4,这一局就结束;CartPole-v1 每局最多 500 步,Gymnasium 给它登记的奖励门槛是 475。这个问题出自 Barto、Sutton、Anderson(1983);这里的物理照 Gymnasium 的 CartPole-v1 写(它默认的欧拉积分)。
+- **环境、一局、策略。** 一个环境就是一套仿真的小车和杆。一局是它从随机的初始状态出发、直到结束或走满 500 步的一次运行。策略是一个网络,看状态的 4 个数(小车位置、小车速度、杆的角度、角速度)决定往哪边推。
+- **REINFORCE。** 最简单的策略梯度方法(Williams,1992):用当前的策略玩完整局,再让那些之后拿到比平均更高回报的动作更容易被选中。没有价值网络(critic),也不是 PPO。
+- **回报、优势。** 一步的回报是这一步的奖励,加上折扣 γ = 0.99 乘以下一步的回报。优势是回报减去基线(这里是这一步还没结束的环境的平均回报),再除以标准差。
+
+#### 一次更新,全在 GPU 上
+
+默认配置:4,096 个环境,每局最多 500 步;策略网络 4 → 64 → 2,激活用 ReLU(就是 MNIST 分类器用的 `MLP` 类);AdamW,学习率 0.01,weight decay 0,也就是 Adam;γ = 0.99;60 次更新;种子 0。`examples/cartpole.py` 里的训练循环:
+
+```python
+episodes = rollout(policy, start(rng, N), T, rng.random((N, T), dtype=np.float32))
+loss = reinforce_loss(policy, episodes, args.discount)
+loss.backward()
+opt.step()
+```
+
+1. **rollout。** 4,096 个环境都从随机的初始状态出发(4 个数各自取 ±0.05 内的均匀分布,和 CartPole-v1 一样),一起走满 500 步。已经结束的环境停着不动,奖励记 0;不自动重置,所以记录里的每一行正好是完整的一局。每一步:策略网络前向出 logits,`sample_actions` 按它们的 softmax 抽动作,`cartpole_step` 让每个环境走一步,全在 GPU 上。一次 rollout 约 3,500 次 kernel 发射,中间不回主机。
+2. **损失。** 仍在 GPU 上:算折扣回报,逐步减去基线,除以标准差,再用这些优势给所选动作的交叉熵加权。
+3. **反向和 AdamW**,和别的模型一样。
+
+主机只生成随机数(初始状态,以及每个环境每一步一个均匀随机数,每次更新拷上去一次),再读回几个求和的结果:平均每局步数,以及算标准差要的两个数。
+
+#### 强化学习的结果
+
+种子 0,M5 Max。每次更新那一批的平均每局步数:
+
+| 第几次更新 | 1 | 10 | 20 | 30 | 40 | 60 |
+|:--|--:|--:|--:|--:|--:|--:|
+| 平均每局步数 | 21.6 | 76.7 | 258.1 | 476.0 | 497.3 | 499.9 |
+
+- **学习。** 第 30 次更新是第一次超过 475。60 次更新里,环境一共真正走了 84,587,423 步;一局结束之后的步数不算。换成种子 1、2,平均每局步数分别在第 39、36 次更新首次超过 475。同一个种子跑两次,逐位相同。
+- **评估。** 训练完,用 4,096 个全新的环境,不再更新。*贪心*是每一步取 logits 大的那个动作;*采样*是和训练时一样按概率抽。
+
+| 种子 | 贪心 | 采样 |
+|:--|:--|:--|
+| 0 | 平均每局 500.00 步;4,096 局里 4,096 局走满 500 步 | 平均 499.99;4,094 局走满 |
+| 1 | 平均 499.95;4,093 局走满 | 平均 500.00;4,095 局走满 |
+| 2 | 4,096 局全部走满 | 4,096 局全部走满 |
+
+- **用时。** 60 次更新约一分钟:独立复核时测到 53 秒,之后三次测到 62 到 77 秒,其中两次开跑前 GPU 上有别的任务占着约 11%;差别的原因没有查明。53 秒那次,到第 30 次更新用了 26.6 秒。一次更新里反向约占八成:rollout 0.11 秒,建损失 0.04 秒,反向 0.74 秒。
+- **吞吐要小心读。** 评估时一次 rollout(2,048,000 个环境步)约 0.1 秒。这个速度主要受发射 kernel 的开销限制(每次 rollout 约 3,500 次发射),说明不了 GPU 仿真能有多快。
+
+#### 强化学习部分加了什么
+
+7 个 kernel,放在 2 个文件里;第 3 层、第 4 层各一个文件;这 4 个文件共 574 行。策略网络、它的反向和 AdamW 都和别的模型共用。cuBLAS、cuDNN 里没有环境、抽样、回报这些东西,所以这里多数 kernel 没有对应的 CUDA 库函数;下表写的是 PyTorch 或 Gymnasium 里做同一件事的写法,照 `layer3_rl.py`、`layer4_rl.py` 的 docstring。
+
+| kernel(文件) | 做什么 | 对应 |
+|:--|:--|:--|
+| `cartpole_step`(`cartpole.metal`) | 每个环境走一步,一个线程管一个:先记下选动作时看到的状态,再加力、做一步欧拉积分、检查边界、写奖励。已经结束的环境不动,奖励 0。 | 没有对应的 CUDA 库函数。Gymnasium 里是 `env.step(action)`,一次一个环境,在 CPU 上用 float64 算;它另有 `CartPoleVectorEnv`,用 numpy 一次走一批,也在 CPU 上。 |
+| `sample_actions`(`reinforce.metal`) | 按每一行 logits 的 softmax 抽一个动作(逆 CDF),用主机生成的均匀随机数。 | `torch.distributions.Categorical(logits=logits).sample()`:分布相同,但随机数来源不同,抽到的动作不会逐个相同。没有对应的 CUDA 库函数。 |
+| `greedy_actions`(`reinforce.metal`) | 取 logits 最大的动作,一样大取编号小的。评估时用。 | `logits.argmax(dim=1)`,有多个最大值时同样返回第一个。cuBLAS 的 `cublasIsamax` 找的是绝对值最大的,不是一回事。 |
+| `discounted_returns`(`reinforce.metal`) | G_t = r_t + γ·G_{t+1},每一局倒着加。 | 没有对应的 CUDA 库函数,PyTorch 也没有;常见写法是在 CPU 上对一局的奖励倒着循环。 |
+| `center_returns`(`reinforce.metal`) | 减基线:第 t 步还没结束的环境的平均回报;一个线程管一步。 | 没有直接对应。 |
+| `weighted_xent_forward`、`weighted_xent_backward`(`reinforce.metal`) | 每行的交叉熵乘一个逐行的权重(这里是优势);权重当常数,不求它的梯度。 | `F.cross_entropy(logits, labels, reduction="none") * weights * scale`。`F.cross_entropy` 自己的 `weight` 参数是按类别的权重,不是按行的,所以没有直接对应。cuDNN 没有对应的调用。 |
+
+第 3 层另有 `dot`,对应 `cublasSdot`(逐元素乘,再求和)。第 4 层有 `weighted_cross_entropy`(一个 autograd 运算)、返回整批记录的 `rollout`,以及 `reinforce_loss`。
+
+设计上的几点,每一条都写在对应的代码旁边:
+
+- **环境放在 GPU 上。** PyTorch 本身没有环境。常见写法是 Gymnasium 的环境在 CPU 上一步步走,每一步把观测拷进 GPU 跑一次策略,再把动作拷回来。这里环境也在 GPU 上。NVIDIA 的 Isaac Gym(Makoviychuk 等,2021)讲的是同一个思路:物理仿真和策略训练都在 GPU 上,数据不经过 CPU。
+- **整批、逐步的基线。** PyTorch 常见的写法(pytorch/examples 里的 `reinforce.py`)是一局一局来:回报在 CPU 上倒着算,减均值、除以标准差,`loss = (-log_prob * returns).sum()`。这里一批 4,096 局都在 GPU 上,每一步减去各自那一步的平均。
+- **`center_returns` 为什么先减这一列的最大值。** 直接把 4,096 个约 100 的回报加起来,float32 的舍入误差有 1e-3 量级。所有局都走满 500 步时,优势本该全是精确的 0,却会剩下这个误差;再除以同样由误差构成的标准差,就成了 O(1) 的推力。先减去这一列的最大值,回报相同的格子差正好是 0。
+- **记录按环境排。** 观测、动作、奖励和随机数都是 `[n, steps]` 的表,第 i 个环境第 t 步在 i·steps + t。奖励兼当「这一步算数」的掩码,这只因为 CartPole 每走一步正好奖励 1 才成立。
+
+#### 强化学习怎么验证的
+
+- **物理。** 2026-12-03 对着 Gymnasium 的 CartPole-v1 源码(main 分支)逐项核对过:常数、公式、欧拉积分的顺序、结束条件、奖励、初始分布、500 步上限都一致。没有和 Gymnasium 的输出对拍,因为测试机上没装 Gymnasium。
+- **kernel。** 每个 kernel 和 float64 的 numpy 参照对拍;环境是逐步对拍:每一步把 GPU 上一步之前的状态喂给参照。
+- **整个一次更新。** 一次完整更新的 loss 和梯度,和一份独立的参照对拍:参照用 numpy 走环境、用 MLX 求梯度。梯度的最大相对误差约 5e-7。
+- **故意注入错误。** 两轮,先 12 个、再 24 个。除了一个只在状态正好落在边界上时才有差别的,都被测试抓到了。
+- **可复现。** 同一个种子跑两次,逐位相同。
+- `tests/test_rl.py` 还检查了策略能学会、训练不漏显存、所有局都走满的一批梯度正好是 0,以及 `cartpole.metal` 开头的 CUDA 写法两条结束线都能走到。和其他 kernel 文件一样,这些 CUDA 写法从没被 nvcc 编译过。
+
+强化学习部分的局限见[诚实的局限](#诚实的局限)。
+
+### 用 CUDA C++ 写 kernel:方言垫片
+
+`opencuda/layer1_cuda_dialect.py` 把一小块 CUDA C++ 子集翻成 MSL,再由运行时编译:只要不出这个子集,kernel 就可以用 CUDA 写,在 Apple GPU 上跑。这一节讲 CUDA kernel 和 MSL kernel 之间真正要改的字有多少,以及垫片为什么宁可拒绝某些写法,也不悄悄翻。
+
+```sh
+python3 examples/cuda_dialect.py
+```
+
+示例翻译两个 `__global__` kernel 和一个 `__device__` 函数,逐行对照打印出来,24 行里改了 6 行。下面是输出开头的节选,去掉了最前面两行(讲开头那三行的中文说明),也去掉了第一个 kernel 之后的部分。`+` 是翻出来的 MSL,`-` 是被替换掉的 CUDA:
+
+```text
+  + #include <metal_stdlib>
+  + using metal::exp; using metal::log; using metal::sqrt; using metal::fabs; using metal::fmax; using metal::fmin; using metal::sin; using metal::cos; using metal::threadgroup_barrier; using metal::mem_flags;
+  + #line 1
+
+逐行对照,- 是 CUDA,+ 是翻出来的 MSL,没改的行只印一次:
+
+  - __global__ void saxpy(unsigned int n, float a, const float* x, float* y)
+  + kernel void saxpy(constant unsigned int& n [[buffer(0)]], constant float& a [[buffer(1)]], device const float* x [[buffer(2)]], device float* y [[buffer(3)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]])
+    {
+        unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i < n) y[i] = a * x[i] + y[i];
+    }
+```
+
+最前面三行是垫片给每份译文加的开头:
+
+- `#include <metal_stdlib>`,MSL 的标准库。
+- 一串 `using`,只引入译文自己要用的名字:下面的规则会写出的八个数学函数和屏障。这里故意不写 `using namespace metal`。写了的话,MSL 标准库里 CUDA 没有的函数(`sign`、`clamp`……)会和用户写的同名 `__device__` 函数一起参加重载决议,参数类型更贴近的那个胜出,代码的意思就悄悄变了。
+- `#line 1`,让 Metal 编译器报错时用 CUDA 源码的行号。
+
+kernel 本身,函数体一个字没改。`threadIdx`、`blockIdx`、`blockDim` 变成同名的 `uint3` 参数,所以 `threadIdx.x` 照样能用。示例接着拿翻出来的 `saxpy` 和 `saxpy.metal` 里手写的 MSL `saxpy` 跑同样的输入,两边的结果逐位相同。
+
+**翻译什么。** 规则列在 `layer1_cuda_dialect.py` 开头,每条都对应 `opencuda/layer1_kernels/README.md` 里 CUDA ↔ MSL 对照表的一行:
+
+- `__global__` → `kernel`。指针参数补 `device` 和 `[[buffer(i)]]` 槽位,标量参数变成 `constant` 引用。
+- `threadIdx`、`blockIdx`、`blockDim`、`gridDim` 变成带属性的 `uint3` 参数,用到哪个才加哪个。
+- `__shared__` → `threadgroup`,只许写在 `__global__` 函数体里。`__syncthreads()` → `threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup)`,即严格的等价写法。
+- `__device__` 函数变成普通函数。它不能直接用 `threadIdx` 这四个:MSL 里它们只是 kernel 的参数,要由 kernel 传进去。
+- 指向 `float`、`int`、`unsigned` 的指针,不管出现在哪里(参数、局部变量、强制转换、`#define`),一律补 `device`;指向它们的引用补 `thread`。也就是说,这些指针都当成指向全局内存:指向 `__shared__` 数组或局部数组的指针、绑在全局内存上的引用,Metal 编译时报类型错。别的类型的指针,当参数时垫片拒绝,写在别处时原样不动,Metal 会报它缺地址空间(explicit address space)。
+- `expf`、`logf`、`sqrtf`、`fabsf`、`fmaxf`、`fminf`、`sinf`、`cosf` 去掉 `f`。能用的数学函数只有这八个:因为没写 `using namespace metal`,别的(`powf`、`floor`、`isnan`、`abs`……)Metal 都报 undeclared identifier。参数是整数时,MSL 的 float 和 half 两个版本匹配得一样好,Metal 报 ambiguous,要先转成 `float`。
+- `#define` 和局部数组原样保留;`#define` 里的内容照样按上面几条改写。
+- 参数只能是 `float`、`int`、`unsigned int`、`unsigned` 或指向它们的指针,`__device__` 函数还可以用引用;返回值只能是 `void` 或这几种标量。注释、空格、换行原样保留,所以译文和原文逐行对齐。
+
+**拒绝什么。** 抛 `CudaDialectError`,带行号和那一行的原文。最要紧的是第一组:Metal 照样编得过、意思却变了的写法。
+
+- 不带 `f` 的小数常量,比如 `0.1`、`1e-3`、十六进制的 `0x1p-3`:它在 CUDA 里是 double,按 fp64 算;MSL 没有 double,会悄悄当成 float。
+- `max`、`min`:对 float,CUDA 的意思就是 `fmaxf`、`fminf`,而 MSL 的 `max`、`min` 对 NaN 怎么处理没有规定。
+- `volatile`,它通常配合依赖 warp 步调一致的老写法。
+- `sizeof`、`alignof`:`uint3` 这类三分量向量(包括 `threadIdx`)在 CUDA 里大小 12、对齐 4,在 MSL 里都是 16。
+- `assert`:测试机上 Metal 把它编成空操作,而 CUDA 里断言失败会中止 kernel。
+
+第二组是会让上面那些检查看漏、或者会把垫片自己写出的字换掉的写法:
+
+- `#define` 里的 `#` 和 `##`,以及二合字母 `%:`、`<%`、`%>`。`ma##x` 就是 `max`。
+- `??/` 这类三连符。测试机上的 Metal 编译器会替换它们,CUDA 不支持;注释末尾的 `??/` 还会让 Metal 把下一行也当成注释。
+- 用反斜杠把两行接成一行,除非是在 `#define` 里、反斜杠前面有空格。反斜杠后面跟空格或 `\r` 的也拒绝,所以 Windows 换行的文件不能这样续行。注释里行尾的反斜杠也拒绝。
+- 宏或函数拿译文自己要用的名字当名字:八个数学函数名(`exp`、`log`……)、`threadgroup_barrier`、`uint3`、`buffer`,以及四个属性名(`thread_position_in_threadgroup` 等)。比如 `#define log(msg)` 会把 `logf` 译成的 `log` 也换掉。
+
+还拒绝:
+
+- Metal 会报错、但报得让人摸不着头脑的:`warpSize`;拿 MSL 的关键字当名字(`device`、`thread`、`half`、`vertex`……)。
+- 子集以外的写法:`double`、`printf`、字符串、模板、类、`using` 这类 C++ 写法;`extern`(动态共享内存);`#define` 以外的预处理指令(如 `#include <mma.h>`);子集以外的双下划线关键字(`__constant__`、`__restrict__`、`__shfl_sync`……);主机端代码(`<<<>>>` 发射是第 2 层 `Kernel.launch` 的事)。
+
+两张单子上都没有的写法(原子操作、texture……)原样交给 Metal 编译器,编不过就报 `CompileError`。
+
+**一个已知的缺口:给标量参数赋值。** CUDA 里标量参数是按值传进来的一份拷贝,kernel 可以改它(`a *= 2.0f`、`n--`)。垫片把标量参数翻成了 `constant` 引用(`layer1_cuda_dialect.py` 开头的规则 3),所以这种赋值会被 Metal 编译器报 const 错误。报错的行号是 CUDA 源码里对的那一行,但它是 Metal 报的 `CompileError`,不是上面那些由垫片给出的拒绝。给指针参数重新赋值(`x += offset`)没问题。
+
+```python
+translate("__global__ void scale(float* y)\n{\n    y[threadIdx.x] *= 0.1;\n}")
+```
+
+```text
+第 3 行:小数常量 0.1 在 CUDA 里是 double,按 fp64 算;MSL 没有 double,会悄悄当成 float。请写成 0.1f
+    y[threadIdx.x] *= 0.1;
+```
+
+**为什么宁可拒绝,也不猜。** 编得过、意思却变了的翻译,算出来的数看着像那么回事,没人会发现。点名哪一行的拒绝,只花你一分钟。所以垫片拒绝那些它知道 Metal 会换个意思照收的写法,其余的交给 Metal 编译器。即使翻译编过了,也不保证和 nvcc 编出来的结果逐位相同:垫片的 docstring 列了几项「已知不保证」(浮点上的差异、C++ 未定义的行为、`long` 的大小、用户给 CUDA 数学函数名加的重载)。
+
+**验证了什么,没验证什么。** 每个 kernel 文件开头的注释里都有等价的 CUDA 写法。`tests/test_cuda_dialect.py` 把这些片段抽出来(16 个文件里的 31 个 kernel),翻译、编译、在 GPU 上跑,和同名的手写 MSL kernel 喂同样的输入,逐位比较全部 buffer:
+
+- 用了几组不整除 block 大小的尺寸,一维的 kernel 另用 96 个线程的 block 再跑一遍;
+- 每个片段里 `<<<grid, block>>>` 那一行另有检查;
+- 两个文件故意跳过:`matmul_simdgroup.metal`(它的 CUDA 写法是 half 输入的 `wmma` 示意,和 float 的 kernel 本来就不等价)和 `matmul_mpp.metal`(cuBLASDx 的示意,不是完整的 kernel)。
+
+这些 CUDA 写法**从没被 nvcc 编译过**,也没在 NVIDIA GPU 上跑过。测试只说明 CUDA 写法和 MSL 写法都经 Metal 编译器编译时算的是同一件事,仅此而已。`compile_cuda()` 在 CUDA 那边的对应物是 NVRTC(NVIDIA 在运行时编译 CUDA 源码的库);这里用的编译器是 Metal 的。
+
+### 画 Mandelbrot 集
+
+```sh
+python3 -B examples/mandelbrot.py
+```
+
+`examples/mandelbrot.py` 用 CUDA 写法写 kernel、经方言垫片翻译后画 Mandelbrot 集,把两张 PNG 写进 `examples/out/`。两张都是 1920×1280,每张的 GPU 时间约 1 毫秒。画之前先在一张 252×168 的小图上和 numpy 写的参照对拍:42,336 个像素里有 195 个迭代次数不同,都在集合边缘;那里的迭代是混沌的,最后一位上的差别也能改变一个点逃逸的时刻。另一个把每个乘法单独成句的 kernel 和 numpy 逐位相同。所以差别很可能来自编译器把同一句里的一次乘和一次加融合成了一次 FMA。这是推断,编译器没有报告过。
+
+### 造词模型
+
+```sh
+python3 -B examples/words.py
+```
+
+`examples/words.py` 用 macOS 自带的词表 `/usr/share/dict/words` 训练一个小 MLP,看前 3 个字母猜下一个,再一个字母一个字母地造出 30 个词。它的验证 loss 是 2.0519,和看同样 3 个字母的计数表的 2.0520 打平:网络没有赢过计数。
+
+## 性能:矩阵乘的八种写法
+
+同一个矩阵乘写成八种,在 M5 Max 上 N = 2048 时从 1,107 GFLOP/s(第 1 级)涨到 32,581(第 7 级)。每一级只比上一级多一个想法;最后一小节写 CUDA 圈的哪些经验在 Apple GPU 上管用、哪些不管用。
+
+**GFLOP/s** 是每秒十亿次浮点运算。两个 N×N 矩阵相乘要做 N³ 次乘加,一次乘加算两次运算,所以 GFLOP/s = 2·N³ ÷ 时间。第 0 到 4 级照 siboehm 的 [*How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance*](https://siboehm.com/articles/22/CUDA-MMM) 的顺序(他的 kernel 1 到 5);第 5 到 7 级用的是 Apple 自己的矩阵函数和矩阵库,他的文章里没有。每一级的讲解和等价的 CUDA 写法在各自的 `opencuda/layer1_kernels/matmul_*.metal` 开头,各级登记在 `opencuda/layer3_blas.py` 的 `MATMUL_BACKENDS` 里。训练仍然用第 1 级。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/ladder-dark.svg">
@@ -358,7 +768,7 @@ python3 bench/matmul_ladder.py --sizes 2048 --backends naive,mpp,mpp_half --out 
 python3 -m pytest tests/test_matmul_ladder.py -q
 ```
 
-- **`--quick`** 跑 256 到 1024,几秒钟。不加它就跑 256 到 4096,约 40 秒,结果写进 `bench/results/matmul_ladder.json`。这个文件是阶梯图的两个数据源之一,想保留仓库里的数据就加 `--out`。
+- **`--quick`** 跑 256 到 1024,几秒钟,结果写进 `bench/results/matmul_ladder_quick.json`,替换仓库里的那一份;阶梯图不用这个文件。不加 `--quick` 就跑 256 到 4096,约 40 秒,结果写进 `bench/results/matmul_ladder.json`。这个文件是阶梯图的两个数据源之一,想保留仓库里的数据就加 `--out`。
 - **参数。** `--sizes`、`--backends`、`--iters` 可以只测一部分;`--max-ms`(默认 100)是跳过的门槛。
 - **先关掉别的用 GPU 的程序。** 游戏、另一个基准测试也会拖慢 GPU 时间。基准测试开跑前会打印 GPU 利用率;不是 0 就说明有别的程序在用 GPU。
 - **打印什么。** 三张表:GPU 时间(主指标)、每次调完就等的墙钟、每批的墙钟。计时方法和它的局限写在 `bench/matmul_ladder.py` 开头。
@@ -375,91 +785,6 @@ python3 -m pytest tests/test_matmul_ladder.py -q
 - **Neural Accelerator:推断,没有观测到。** float 输入时,`mpp` 的吞吐和普通 float FMA 指令差不多(约 12 对 11 TFLOP/s),看不出加速。half 输入时,只算乘法那个 kernel 约 45 TFLOP/s,half FMA 约 21(N = 2048 和 4096;和上面的表不同,这里不含两次转换),快了大约一倍,由此推断它用上了 M5 的 Neural Accelerator。这两组对比都来自一个不在仓库里的微基准,它未必摸到了峰值;系统也没有接口报告加速器有没有被用上。
 - **计时上的怪现象,原因没查明。** 每次调用各写各的 C 时,第 0 到 4 级的 command buffer 在 GPU 上会重叠,`simdgroup` 和 `mpp` 的不会。开发时在 N = 256 逐次调用计时,不同轮次差过 4 倍多;复核时没有再出现。
 
-## 第四课 · CUDA 方言垫片
-
-`opencuda/layer1_cuda_dialect.py` 把一小块 CUDA C++ 子集翻成 MSL,再由运行时编译:只要不出这个子集,kernel 就可以用 CUDA 写,在 Apple GPU 上跑。读完这一课,你会知道 CUDA kernel 和 MSL kernel 之间真正要改的字有多少,以及垫片为什么宁可拒绝某些写法,也不悄悄翻。
-
-```sh
-python3 examples/04_cuda_dialect.py
-```
-
-示例翻译两个 `__global__` kernel 和一个 `__device__` 函数,逐行对照打印出来,24 行里改了 6 行。下面是输出开头的节选,去掉了最前面两行(讲开头那三行的中文说明),也去掉了第一个 kernel 之后的部分。`+` 是翻出来的 MSL,`-` 是被替换掉的 CUDA:
-
-```text
-  + #include <metal_stdlib>
-  + using metal::exp; using metal::log; using metal::sqrt; using metal::fabs; using metal::fmax; using metal::fmin; using metal::threadgroup_barrier; using metal::mem_flags;
-  + #line 1
-
-逐行对照,- 是 CUDA,+ 是翻出来的 MSL,没改的行只印一次:
-
-  - __global__ void saxpy(unsigned int n, float a, const float* x, float* y)
-  + kernel void saxpy(constant unsigned int& n [[buffer(0)]], constant float& a [[buffer(1)]], device const float* x [[buffer(2)]], device float* y [[buffer(3)]], uint3 threadIdx [[thread_position_in_threadgroup]], uint3 blockIdx [[threadgroup_position_in_grid]], uint3 blockDim [[threads_per_threadgroup]])
-    {
-        unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-        if (i < n) y[i] = a * x[i] + y[i];
-    }
-```
-
-最前面三行是垫片给每份译文加的开头:
-
-- `#include <metal_stdlib>`,MSL 的标准库。
-- 一串 `using`,只引入译文自己要用的名字:下面的规则会写出的六个数学函数和屏障。这里故意不写 `using namespace metal`。写了的话,MSL 标准库里 CUDA 没有的函数(`sign`、`clamp`……)会和用户写的同名 `__device__` 函数一起参加重载决议,参数类型更贴近的那个胜出,代码的意思就悄悄变了。
-- `#line 1`,让 Metal 编译器报错时用 CUDA 源码的行号。
-
-kernel 本身,函数体一个字没改。`threadIdx`、`blockIdx`、`blockDim` 变成同名的 `uint3` 参数,所以 `threadIdx.x` 照样能用。示例接着拿翻出来的 `saxpy` 和第一课手写的 MSL `saxpy` 跑同样的输入,两边的结果逐位相同。
-
-**翻译什么。** 规则列在 `layer1_cuda_dialect.py` 开头,每条都对应 `opencuda/layer1_kernels/README.md` 里 CUDA ↔ MSL 对照表的一行:
-
-- `__global__` → `kernel`。指针参数补 `device` 和 `[[buffer(i)]]` 槽位,标量参数变成 `constant` 引用。
-- `threadIdx`、`blockIdx`、`blockDim`、`gridDim` 变成带属性的 `uint3` 参数,用到哪个才加哪个。
-- `__shared__` → `threadgroup`,只许写在 `__global__` 函数体里。`__syncthreads()` → `threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup)`,即严格的等价写法。
-- `__device__` 函数变成普通函数。它不能直接用 `threadIdx` 这四个:MSL 里它们只是 kernel 的参数,要由 kernel 传进去。
-- 指向 `float`、`int`、`unsigned` 的指针,不管出现在哪里(参数、局部变量、强制转换、`#define`),一律补 `device`;指向它们的引用补 `thread`。也就是说,这些指针都当成指向全局内存:指向 `__shared__` 数组或局部数组的指针、绑在全局内存上的引用,Metal 编译时报类型错。别的类型的指针,当参数时垫片拒绝,写在别处时原样不动,Metal 会报它缺地址空间(explicit address space)。
-- `expf`、`logf`、`sqrtf`、`fabsf`、`fmaxf`、`fminf` 去掉 `f`。能用的数学函数只有这六个:因为没写 `using namespace metal`,别的(`powf`、`floor`、`isnan`、`abs`……)Metal 都报 undeclared identifier。参数是整数时,MSL 的 float 和 half 两个版本匹配得一样好,Metal 报 ambiguous,要先转成 `float`。
-- `#define` 和局部数组原样保留;`#define` 里的内容照样按上面几条改写。
-- 参数只能是 `float`、`int`、`unsigned int`、`unsigned` 或指向它们的指针,`__device__` 函数还可以用引用;返回值只能是 `void` 或这几种标量。注释、空格、换行原样保留,所以译文和原文逐行对齐。
-
-**拒绝什么。** 抛 `CudaDialectError`,带行号和那一行的原文。最要紧的是第一组:Metal 照样编得过、意思却变了的写法。
-
-- 不带 `f` 的小数常量,比如 `0.1`、`1e-3`、十六进制的 `0x1p-3`:它在 CUDA 里是 double,按 fp64 算;MSL 没有 double,会悄悄当成 float。
-- `max`、`min`:对 float,CUDA 的意思就是 `fmaxf`、`fminf`,而 MSL 的 `max`、`min` 对 NaN 怎么处理没有规定。
-- `volatile`,它通常配合依赖 warp 步调一致的老写法。
-- `sizeof`、`alignof`:`uint3` 这类三分量向量(包括 `threadIdx`)在 CUDA 里大小 12、对齐 4,在 MSL 里都是 16。
-- `assert`:测试机上 Metal 把它编成空操作,而 CUDA 里断言失败会中止 kernel。
-
-第二组是会让上面那些检查看漏、或者会把垫片自己写出的字换掉的写法:
-
-- `#define` 里的 `#` 和 `##`,以及二合字母 `%:`、`<%`、`%>`。`ma##x` 就是 `max`。
-- `??/` 这类三连符。测试机上的 Metal 编译器会替换它们,CUDA 不支持;注释末尾的 `??/` 还会让 Metal 把下一行也当成注释。
-- 用反斜杠把两行接成一行,除非是在 `#define` 里、反斜杠前面有空格。反斜杠后面跟空格或 `\r` 的也拒绝,所以 Windows 换行的文件不能这样续行。注释里行尾的反斜杠也拒绝。
-- 宏或函数拿译文自己要用的名字当名字:六个数学函数名(`exp`、`log`……)、`threadgroup_barrier`、`uint3`、`buffer`,以及四个属性名(`thread_position_in_threadgroup` 等)。比如 `#define log(msg)` 会把 `logf` 译成的 `log` 也换掉。
-
-还拒绝:
-
-- Metal 会报错、但报得让人摸不着头脑的:`warpSize`;拿 MSL 的关键字当名字(`device`、`thread`、`half`、`vertex`……)。
-- 子集以外的写法:`double`、`printf`、字符串、模板、类、`using` 这类 C++ 写法;`extern`(动态共享内存);`#define` 以外的预处理指令(如 `#include <mma.h>`);子集以外的双下划线关键字(`__constant__`、`__restrict__`、`__shfl_sync`……);主机端代码(`<<<>>>` 发射是第 2 层 `Kernel.launch` 的事)。
-
-两张单子上都没有的写法(原子操作、texture……)原样交给 Metal 编译器,编不过就报 `CompileError`。
-
-```python
-translate("__global__ void scale(float* y)\n{\n    y[threadIdx.x] *= 0.1;\n}")
-```
-
-```text
-第 3 行:小数常量 0.1 在 CUDA 里是 double,按 fp64 算;MSL 没有 double,会悄悄当成 float。请写成 0.1f
-    y[threadIdx.x] *= 0.1;
-```
-
-**为什么宁可拒绝,也不猜。** 编得过、意思却变了的翻译,算出来的数看着像那么回事,没人会发现。点名哪一行的拒绝,只花你一分钟。所以垫片拒绝那些它知道 Metal 会换个意思照收的写法,其余的交给 Metal 编译器。即使翻译编过了,也不保证和 nvcc 编出来的结果逐位相同:垫片的 docstring 列了几项「已知不保证」(浮点上的差异、C++ 未定义的行为、`long` 的大小、用户给 CUDA 数学函数名加的重载)。
-
-**验证了什么,没验证什么。** 每个 kernel 文件开头的注释里都有等价的 CUDA 写法。`tests/test_cuda_dialect.py` 现在把这些片段抽出来(11 个文件里的 17 个 kernel),翻译、编译、在 GPU 上跑,和同名的手写 MSL kernel 喂同样的输入,逐位比较全部 buffer:
-
-- 用了几组不整除 block 大小的尺寸,一维的 kernel 另用 96 个线程的 block 再跑一遍;
-- 每个片段里 `<<<grid, block>>>` 那一行另有检查;
-- 两个文件故意跳过:`matmul_simdgroup.metal`(它的 CUDA 写法是 half 输入的 `wmma` 示意,和 float 的 kernel 本来就不等价)和 `matmul_mpp.metal`(cuBLASDx 的示意,不是完整的 kernel)。
-
-这些 CUDA 写法**从没被 nvcc 编译过**,也没在 NVIDIA GPU 上跑过。测试只说明 CUDA 写法和 MSL 写法都经 Metal 编译器编译时算的是同一件事,仅此而已。`compile_cuda()` 在 CUDA 那边的对应物是 NVRTC(NVIDIA 在运行时编译 CUDA 源码的库);这里用的编译器是 Metal 的。
-
 ## 诚实的局限
 
 引用本仓库的任何数字之前,先看这一节。
@@ -469,24 +794,33 @@ translate("__global__ void scale(float* y)\n{\n    y[threadIdx.x] *= 0.1;\n}")
 - **全部数字只来自一台机器。** M5 Max,macOS 27.2.1,Python 3.9.13,numpy 2.0.2,pyobjc-core 11.1,MLX 0.29.3。别的芯片和系统没测过。GPU 频率随温度和负载变,Metal 不让应用锁频。
 - **小尺寸测的是开销。** N = 256 时 Python 提交一次比 GPU 算一次还久,数字以提交开销为主,说明不了 kernel 的快慢。
 - **CUDA 一侧没在 NVIDIA 硬件上跑过。** 本仓库里的 CUDA 写法都没被 nvcc 编译过,也没在 NVIDIA GPU 上跑过。`wmma` 和 cuBLASDx 的示意根本没编译过。
+- **强化学习:一个环境,一种算法。** 只有 CartPole 和 REINFORCE:没有别的环境,没有 critic,没有 PPO。
+- **强化学习:物理是 float32。** Gymnasium 用 float64 算 CartPole,这里是 float32,所以轨迹会慢慢和 Gymnasium 的分开。这对统计结果有多大影响没量过;而且物理只对着 Gymnasium 的源码核对过,没和它的输出对拍。
+- **强化学习:显存和速度。** 损失对全部 4,096 × 500 行做前向,包括一局结束之后的那些步,约占 1.6 GB 显存。反向是瓶颈,约占每次更新的八成。kernel 用 32 位整数做下标,所以 4 × 环境数 × 步数要小于 2³²,代码里没有检查。
+- **强化学习:梯度为 0 时权重也会动。** 一批里所有局都走满 500 步时,梯度正好是 0,但 AdamW 仍会按动量走一小步,PyTorch 的 Adam 也是这样。
+- **强化学习:rollout 的速度受发射开销限制。** 约 0.1 秒走 2,048,000 个环境步,瓶颈是每次 rollout 约 3,500 次 kernel 发射,不能当成 GPU 仿真能力的量度。
 
 ## 仓库结构
 
 | 路径 | 是什么 |
 |:--|:--|
-| `opencuda/layer1_kernels/*.metal` | 第 1 层:13 个 kernel 文件。每个文件开头写了想法、等价的 CUDA 写法和坑。 |
+| `opencuda/layer1_kernels/*.metal` | 第 1 层:18 个 kernel 文件(`attention.metal`、`layernorm.metal`、`adamw.metal` 给 GPT;`cartpole.metal`、`reinforce.metal` 给强化学习)。每个文件开头写了想法、等价的 CUDA 写法和坑。 |
 | `opencuda/layer1_kernels/README.md` | 对照表:CUDA 的内置变量、地址空间、屏障和 MSL 里的名字并排,带出处 |
-| `opencuda/layer1_cuda_dialect.py` | 第 1 层:CUDA 方言垫片(第四课) |
+| `opencuda/layer1_cuda_dialect.py` | 第 1 层:CUDA 方言垫片 |
 | `opencuda/layer2_runtime.py` | 第 2 层:运行时 |
 | `opencuda/layer3_blas.py` | 第 3 层:库,含 `MATMUL_BACKENDS` |
+| `opencuda/layer3_transformer.py`、`opencuda/layer3_rl.py` | 第 3 层:GPT 和强化学习两部分的库函数 |
 | `opencuda/layer4_autograd.py`、`opencuda/layer4_nn.py` | 第 4 层:`Tensor` 和 autograd;`Linear`、`MLP`、`SGD` |
+| `opencuda/layer4_transformer.py` | 第 4 层:GPT 的运算,以及 `LayerNorm`、`Block`、`GPT`、`AdamW` |
+| `opencuda/layer4_rl.py` | 第 4 层:`weighted_cross_entropy`、`rollout`、`reinforce_loss` |
 | `opencuda/_metal.py` | 管道代码:经 pyobjc-core 够到 Metal API |
-| `examples/01_saxpy.py`、`examples/02_mnist_mlp.py`、`examples/04_cuda_dialect.py` | 第一、二、四课 |
-| `bench/matmul_ladder.py` | 第三课:基准测试 |
+| `examples/` | `saxpy.py`、`mnist_mlp.py`、`tiny_gpt.py` 和 `prepare_philosophy.py`、`cartpole.py`、`cuda_dialect.py`、`mandelbrot.py`、`words.py` |
+| `examples/out/` | 示例写出的图片(不进 git) |
+| `bench/matmul_ladder.py` | 矩阵乘基准测试 |
 | `bench/results/` | 基准测试的原始输出;两次完整运行是阶梯图的数据源 |
 | `assets/` | README 的图;由 `assets/build/gen.py` 生成 |
 | `tests/` | pytest 测试 |
-| `data/mnist/` | 你放 MNIST 的地方(不进 git) |
+| `data/` | 你放 MNIST 和 GPT 文本的地方(不进 git) |
 
 ## 测试
 
@@ -497,7 +831,7 @@ python3 -m pytest tests -q
 MTL_DEBUG_LAYER=1 python3 -m pytest tests -q
 ```
 
-在测试机上,两条都报告 568 passed。第二条打开 Metal 的 API 校验层,便宜地再查一遍运行时对 Metal 的用法。
+在测试机上,两条都报告 808 passed。第二条打开 Metal 的 API 校验层,便宜地再查一遍运行时对 Metal 的用法。
 
 - **`test_kernels.py`** 每个 kernel 和 numpy 对拍,包括元素数不整除 block 的尺寸,以及 block 不是 2 的幂的情况。输出 buffer 后面带一段哨兵尾巴,kernel 越界写了就能抓到。
 - **`test_runtime.py`** 测错误路径、异步语义和内存。内存测试同时看 GPU 内存和还活着的 buffer 个数。
@@ -505,6 +839,8 @@ MTL_DEBUG_LAYER=1 python3 -m pytest tests -q
 - **`test_matmul_ladder.py`** 每一级和 numpy(float64)对拍。
 - **`test_autograd.py`** 梯度和一份 numpy 手写的版本对拍,装了 MLX 的话再和 MLX 对拍;还测计算图的生命周期、内存,以及一次简短的训练。
 - **`test_cuda_dialect.py`** 测垫片:每条翻译规则、文件开头的 CUDA 写法在 GPU 上跑、每一种拒绝。
+- **`test_transformer.py`** 测 GPT:kernel 和 numpy 对拍,各个运算和整个模型和 MLX 对拍,AdamW 和 numpy 对拍,还有因果性和内存(见 [GPT 怎么验证的](#gpt-怎么验证的))。
+- **`test_rl.py`** 测强化学习:每个 kernel 和 numpy 对拍、环境逐步对拍、带权交叉熵和 MLX 对拍、整个一次更新和独立参照对拍,还有能学会、可复现、内存,以及所有局都走满时梯度为 0(见[强化学习怎么验证的](#强化学习怎么验证的))。
 
 ## 重新生成图
 
@@ -514,7 +850,7 @@ MTL_DEBUG_LAYER=1 python3 -m pytest tests -q
 python3 assets/build/gen.py
 ```
 
-只用标准库。它读 `bench/results/` 里的两次完整运行,写出 `assets/hero-{dark,light}.svg`、`assets/ladder-{dark,light}.svg` 和 `assets/build/ladder_summary.json`;再跑一遍,文件逐字节相同。图里的文字不分 README 的语言,都是英文;项目名是脚本开头的一个常量。
+只用标准库。它读 `bench/results/` 里的两次完整运行,写出 `assets/hero-{dark,light}.svg`、`assets/ladder-{dark,light}.svg` 和 `assets/build/ladder_summary.json`;再跑一遍,文件逐字节相同。图里的文字不分 README 的语言,都是英文;项目名和横幅上的文字是脚本开头的几个常量。
 
 想用自己机器的数据画阶梯图,就把两次运行都换掉再生成:
 
@@ -533,8 +869,15 @@ python3 assets/build/gen.py
 - **[aditvenk/mpp-bad-examples](https://github.com/aditvenk/mpp-bad-examples)**,`matmul2d` 静默算错的复现。本仓库把 tile 控制在 128 以内,就是因为它。
 - **[MLX](https://github.com/ml-explore/mlx)**,测试里的第二份梯度参照、基准测试里的参照线。本仓库对照的 fast math 设置也是查它的源码确认的。
 - **[llama.cpp 的 ggml-metal](https://github.com/ggml-org/llama.cpp/tree/master/ggml/src/ggml-metal)**,实际在用的一大套手写 Metal kernel,读懂这里之后值得接着读。
-- **NVIDIA** 的 [CUDA Programming Guide](https://docs.nvidia.com/cuda/cuda-programming-guide/) 和 [cuBLASDx 文档](https://docs.nvidia.com/cuda/cublasdx/),对照里 CUDA 那一侧的出处。
+- **NVIDIA** 的 [CUDA Programming Guide](https://docs.nvidia.com/cuda/cuda-programming-guide/)、[cuBLASDx 文档](https://docs.nvidia.com/cuda/cublasdx/),以及 cuBLAS 和 cuDNN 的文档,对照里 CUDA 那一侧的出处。
+- **[nanoGPT](https://github.com/karpathy/nanoGPT)** 和 GPT-2,GPT 照它们的结构;以及 PyTorch 的文档,对照里 PyTorch 那一侧的出处。
+- **MIT 的 [Internet Classics Archive](https://classics.mit.edu/)**,GPT 文本的来源。
+- **[Gymnasium](https://github.com/Farama-Foundation/Gymnasium)**,物理对着它的 CartPole-v1 源码核对过;**Barto、Sutton、Anderson(1983)**,CartPole 问题的出处;**Williams(1992)**,REINFORCE 的出处;**Makoviychuk 等(2021)** 的 [Isaac Gym](https://arxiv.org/abs/2108.10470),仿真和训练都放在 GPU 上的思路。
 - **[CuMetal](https://github.com/Lulzx/cuda-metal)** 和 **[mvcc](https://github.com/doximity/mvcc)**,想真的在 Mac 上跑 CUDA 代码时用它们。
+
+## 这是谁写的
+
+这个项目是 Claude Mythos 5.2 写的。代码、测试和这份 README 都出自 Anthropic 的 Claude Mythos 5.2(在 Claude Code 里工作):它规划、验收,大部分实现和独立复核交给了 Claude Opus 5.5 子 agent。方向由 [@Justaboringname](https://github.com/Justaboringname) 定。
 
 ## 许可证
 

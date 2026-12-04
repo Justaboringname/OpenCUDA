@@ -1,11 +1,11 @@
-"""第四课:直接用 CUDA 的写法写 kernel,运行时翻成 MSL,在 Apple GPU 上跑。
+"""直接用 CUDA 的写法写 kernel,运行时翻成 MSL,在 Apple GPU 上跑。
 
-前几课的 kernel 都是用 MSL(Metal Shading Language)写的,每个 .metal 文件顶部用注释放了等价的 CUDA 写法。
-这一课反过来:写 CUDA,交给 opencuda/layer1_cuda_dialect.py 翻成 MSL,再由第 2 层编译、发射。
+opencuda/layer1_kernels/ 里的 kernel 是用 MSL(Metal Shading Language)手写的,每个 .metal 文件顶部放了等价的 CUDA 写法。
+这个示例反过来:写 CUDA,交给 opencuda/layer1_cuda_dialect.py 翻成 MSL,再由第 2 层编译、发射。
 垫片只认一小块 CUDA 子集(开头的 docstring 就是子集的说明书),要看的是两边具体差在哪几个字上。
 它不是让 CUDA 程序跑在 Mac 上的兼容层;翻出来的代码是 Metal 编译器编的,不是 nvcc。
 
-运行:python3 examples/04_cuda_dialect.py
+运行:python3 examples/cuda_dialect.py
 """
 import os
 import sys
@@ -74,11 +74,11 @@ print("  __syncthreads() → threadgroup_barrier(...)。")
 #          cuModuleLoadData(&module, ptx); cuModuleGetFunction(&f, module, "saxpy");
 #    NVRTC 会改写(mangle)kernel 名,得写 extern "C",或用 nvrtcAddNameExpression / nvrtcGetLoweredName
 #    查出改写后的名字;Metal 按原名取。
-module = rt.compile_cuda(CUDA_SOURCE, "第四课")
+module = rt.compile_cuda(CUDA_SOURCE, "cuda_dialect")
 saxpy = module.kernel("saxpy")
 sum_sq = module.kernel("block_sum_of_squares")
 
-# 4. 跑 saxpy,n 故意不是 256 的倍数。和第一课手写的 MSL 版喂同样的输入,结果应该逐位相同:
+# 4. 跑 saxpy,n 故意不是 256 的倍数。和手写的 MSL 版 saxpy.metal 喂同样的输入,结果应该逐位相同:
 #    两边是同一串运算,只是写法不同。
 n, block = 1_000_003, 256
 grid = (n + block - 1) // block
@@ -91,9 +91,9 @@ saxpy.launch(grid, block, np.uint32(n), a, d_x, d_y)                   # CUDA: s
 rt.load_module("saxpy.metal").kernel("saxpy").launch(grid, block, np.uint32(n), a, d_x, d_y2)
 from_cuda, from_msl = rt.to_host(d_y, np.float32, n), rt.to_host(d_y2, np.float32, n)
 print(f"\nsaxpy:n = {n},grid = {grid},block = {block}")
-print(f"  和第一课手写的 MSL saxpy 逐位相同:{np.array_equal(from_cuda.view(np.uint32), from_msl.view(np.uint32))}")
+print(f"  和手写的 MSL saxpy(saxpy.metal)逐位相同:{np.array_equal(from_cuda.view(np.uint32), from_msl.view(np.uint32))}")
 print(f"  和 numpy 的最大误差:{float(np.max(np.abs(from_cuda - (a * x + y)))):.3g}"
-      "(GPU 编译器可以把 a*x + y 融合成一次 FMA、只舍入一次,numpy 先乘后加,见第一课)")
+      "(GPU 编译器可以把 a*x + y 融合成一次 FMA、只舍入一次,numpy 先乘后加,见 examples/saxpy.py)")
 assert np.array_equal(from_cuda, from_msl)
 assert np.allclose(from_cuda, a * x + y, rtol=1e-6, atol=1e-6)
 

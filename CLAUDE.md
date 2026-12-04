@@ -2,13 +2,21 @@
 
 _Last updated: 2026-12-03_
 
-项目名是 **Open CUDA**（2026-12-03 用户定的）。Python 包名 `opencuda`，本地目录仍是 `~/Projects/shuqie`（`shuqie`「竖切」是早先的工作名）。CUDA 是 NVIDIA 商标，而且本项目不是兼容层：README「这是什么，不是什么」里的「不是什么」「名字」「商标」三条要一直留着，别写出「开源版 CUDA」「能跑 CUDA 程序」这类意思。
+项目名是 **Open CUDA**（2026-12-03 用户定的）。Python 包名 `opencuda`，本地目录仍是 `~/Projects/shuqie`（`shuqie`「竖切」是早先的工作名）。CUDA 是 NVIDIA 商标。
+
+**定位（2026-12-03 用户定的，原话「这个就是开源版 CUDA，可以允许用户在自己的 Apple Silicon 上训练小模型」）。** 对外写成 Apple Silicon 上的开源版 CUDA，重点是能在自己的 Mac 上训练小模型。别再把它写成「只是教学项目」，也别把 Open 解释成「打开来看」：Open 就是开源。事实部分照旧要写清楚：它是从头独立实现的，不能运行现成的 CUDA 程序或二进制，和 NVIDIA 没有关系；README 里「不能做什么」和「商标」两条要一直留着，不许写出「能跑 CUDA 程序」的意思。
+
+同一天用户又把说法定为「自己写了一套 pre-train 和 RL 的 infra，类似于 CUDA」（「移植」不准确，是从头自己写的）。README 开头、横幅、仓库简介以这句为准。
+
+**不是课程（2026-12-03 用户原话「你不要第一课、第二课、第三课了，这不是上课，这是一个开源项目」）。** README、注释、docstring、程序输出里都不用「第 N 课 / Lesson N / 这一课」的说法，示例文件名不带课号。README 按开源项目的文档来组织：是什么、能做什么、快速开始、示例、架构、性能、局限。讲原理的内容可以留，但写成文档，不写成课文。
+
+**署名（2026-12-03 用户要求）。** README 要写明这个项目是 Claude Mythos 5.2 写的。实际情况是 Mythos 5.2 主会话规划、验收，大部分实现和独立复核由 Opus 5.5 子 agent 完成，README 照实写。
 
 ## 这是什么
 
-教学项目：用约 2,500 行，在 Apple GPU（Metal）上把 CUDA 技术栈的四层各做一个极小版，从上到下连通，端到端训练一个小模型。
+Apple Silicon 上的开源版 CUDA：在 Apple GPU（Metal）上把 CUDA 技术栈的四层各做一个极小版，从上到下连通，端到端训练小模型。代码同时是写给人读的教程。2026-12-03 又在同样的四层上加了两部分：预训练一个字符级小 GPT，和用策略梯度做强化学习（GPU 上并行的 CartPole 环境）。
 
-不是「让 CUDA 程序在 Mac 上跑」的兼容层，那件事 CuMetal 和 mvcc 已经做了。本项目的看点是两样：「CUDA 四层 ↔ Metal」逐层对照的讲法，以及 M5 上矩阵乘的性能阶梯图。
+它不能让现成的 CUDA 程序在 Mac 上跑，那件事 CuMetal 和 mvcc 已经做了。本项目的看点是三样：能在自己的 Mac 上训练小模型（MNIST、小 GPT），「CUDA 四层 ↔ Metal」逐层对照的讲法，以及 M5 上矩阵乘的性能阶梯图。
 
 ## 四层与目录
 
@@ -21,12 +29,14 @@ _Last updated: 2026-12-03_
 
 `opencuda/_metal.py` 是「Python 怎么够到 Metal」的管道代码，不属于四层，其他文件不直接碰 Objective-C。
 
+GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/attention.metal`、`layernorm.metal`、`adamw.metal`；第 3 层 `opencuda/layer3_transformer.py`；第 4 层 `opencuda/layer4_transformer.py`；示例 `examples/tiny_gpt.py`；测试 `tests/test_transformer.py`。核心四层的文件没有因为它改动。
+
 ## 硬规矩
 
 - 上层只调下一层：4 → 3 → 2 → 1。计算路径里不许出现 MLX、MPS、Accelerate、PyTorch，也不许用 numpy 做运算。numpy 只用来在主机端装数据和当测试参照；MLX 只允许出现在 `tests/` 里当对拍参照，以及在 `bench/` 里当性能参照线。
 - 第 2 层直接调 Metal API，不用 `mx.fast.metal_kernel`，否则这层等于没做。
 - 每个 kernel 文件顶部用注释放等价的 CUDA 写法；第 2 层每个公开函数的 docstring 写明它对应哪个 CUDA 调用。对照写错了算 bug。
-- 代码是给人读的：四层加起来约 2,500 行的预算（不含测试），宁可少功能。2026-12-03 时 `opencuda/` 下 .py 加 .metal 共 2,419 行，剩下的余量很小，加东西前先想能删什么。Python 3.9 兼容。
+- 代码是给人读的：四层加起来约 2,500 行的预算（不含测试），宁可少功能。这个预算只管核心四层（kernel、运行时、库、框架里最初的那批文件）：2026-12-03 时是 2,420 行，剩下的余量很小，加东西前先想能删什么。GPT 的 5 个文件单算，预算 800 行，现在 696 行；强化学习的 4 个文件单算，预算 600 行，现在 574 行（所以对整个 `opencuda/` 数行数会得到约 3,690）。Python 3.9 兼容。
 - Apple GPU 没有 fp64，全程 float32；遇到 float64 输入要报清楚的错。
 - 每个 kernel 都要有和 numpy 的对拍测试，包含元素数不整除 block 大小的形状，以及 block 不是 2 的幂的情况。（`simdgroup`、`mpp`、`mpp_half` 三个矩阵乘 kernel 例外：它们必须正好 128 个线程，见「矩阵乘阶梯的已知约束」。）
 
@@ -84,13 +94,46 @@ _Last updated: 2026-12-03_
 - 内置变量 `threadIdx`、`blockIdx`、`blockDim`、`gridDim` 翻成同名的 `uint3` kernel 参数，只声明用到的。`blockDim` 对应 `threads_per_threadgroup`，前提是第 2 层只用 `dispatchThreadgroups`。指针一律当成 device 指针。
 - 两边确实不同、所以拒绝的例子：不带 f 的小数常量（CUDA 是 double）、`max` / `min`（NaN 行为）、`sizeof(uint3)`（MSL 是 16 字节，CUDA 是 12）、`assert`（Metal 上是空操作）、三连符（本机 Metal 编译器会替换，CUDA 不支持）。
 - 「已知不保证」写在垫片的 docstring 里：数学函数精度和非规格化数、C++ 未定义行为、`long` 的位宽、用户给 CUDA 数学函数名加的重载。
-- 每个 kernel 文件头部的「等价的 CUDA 写法」现在有测试依赖：标记行是「等价的 CUDA 写法」，代码行是 `//` 后跟三个空格。测试把它们抽出来翻译、在 GPU 上运行，和手写的 MSL kernel 逐位比较（11 个文件、17 个 kernel）。新增或改 kernel 时，注释里的 kernel 名、参数顺序、哪些是指针、`<<<>>>` 那一行都要和 MSL 一致，并更新 `tests/test_cuda_dialect.py` 里的 `SIZES`、`BORROWED_LAUNCH` 或 `SKIPPED`，否则 `test_every_file_runs_or_is_skipped` 会失败。
+- 每个 kernel 文件头部的「等价的 CUDA 写法」现在有测试依赖：标记行是「等价的 CUDA 写法」，代码行是 `//` 后跟三个空格。测试把它们抽出来翻译、在 GPU 上运行，和手写的 MSL kernel 逐位比较（16 个文件、31 个 kernel）。新增或改 kernel 时，注释里的 kernel 名、参数顺序、哪些是指针、`<<<>>>` 那一行都要和 MSL 一致，并更新 `tests/test_cuda_dialect.py` 里的 `SIZES`、`BORROWED_LAUNCH` 或 `SKIPPED`，否则 `test_every_file_runs_or_is_skipped` 会失败。
 - 这些 CUDA 写法从没被 nvcc 编译过，也没在 NVIDIA 硬件上跑过。任何文档都要写明这一点。
+- 已知限制（2026-12-03 发现，已写进垫片 docstring 和 README）：按值传入的标量参数翻成了 `constant T&`，所以在 kernel 里给它赋值（`a *= 2.0f`、`n--`，CUDA 里合法）会被 Metal 编译器报 const 错误，行号是对的。给指针参数重新赋值（`x += ...`）没问题，实测算对。
+- 另外两个示例（2026-12-03 加）：`examples/mandelbrot.py` 用 CUDA 写法画 Mandelbrot，`examples/words.py` 用 `/usr/share/dict/words` 训练字符级造词 MLP。输出在 `examples/out/`，不进 git。
+- 垫片认八个数学函数：exp、log、sqrt、fabs、fmax、fmin、sin、cos（sin、cos 是 2026-12-03 为 CartPole 加的）。
+
+## GPT 的已知约束（改设计前先看）
+
+- 结构：字符级、只有解码器；pre-LN、ReLU、没有 dropout、输出层不和词嵌入共享权重。激活一律是二维 `[B·T, C]`，batch 大小显式传给需要它的运算。
+- 嵌入没有新 kernel：词嵌入是 one-hot 乘表（one-hot 在主机上建，每次前向多一个同步点），位置嵌入复用 `add_bias`。位置表只有序列长度等于 context 时能求梯度。
+- `bmm` 的转置用步长表示（行步长、列步长），不搬数据。`causal_softmax` 用 `r % cols` 定位，前提是打分矩阵是方阵；被遮住的格子写精确的 0，所以反向里的掩码判断其实是多余的。
+- LayerNorm：ε 写死 1e-5；方差分两遍算（一遍公式的误差大两个数量级）；dγ、dβ 不在 kernel 里累加，交给 `column_sum`，所以没有数据竞争。
+- AdamW 照 `torch.optim.AdamW` 的公式；weight decay 作用在全部参数上（含 LayerNorm 和 bias，nanoGPT 不这样）；每个参数各记步数；step 之后 `.grad` 设成 None。
+- key 那个 Linear 的 bias 梯度在数学上恒为 0，整个 GPT 的对拍测试对它单独处理。
+- 测试的规矩：第 3 层的函数要用超过一个 block 的尺寸测（`test_layer3_grids_cover_every_row`），否则 grid 算错测不出来；泄漏测试要包含「建图但不 backward」的情况，否则反向闭包的引用环测不出来（核心课 `test_autograd` 的泄漏测试有同样的盲点，还没补）。
+- 方言测试的登记：所有尺寸之积决定 buffer 长度，uint 标量不能取 0；新的 float 标量名要登记进 `FLOATS`；一维 kernel 的集合被 `test_one_d_kernels_also_run_with_block_96` 钉住；同一个 .metal 里的 `dim3 x(...);` 会被所有 kernel 共用，新文件的 grid 写在 `<<<>>>` 里。
+- 训练逐位可复现：同样的命令跑两次，loss 和生成的文字完全相同。
+- `examples/tiny_gpt.py` 给了 `--text` 就只读那个文件，不存在就报错；不给时先找 `data/tinyshakespeare.txt`，再退到 zsh 手册。脚本不保存中途最好的权重。
+- 2026-12-03 的数字（M5 Max，`data/philosophy.txt`，验证 loss 单位 nat）：默认配置（3 层、宽 128、上下文 64，62 万参数）3000 步 101 秒，1.2218；大配置（4 层、宽 192、上下文 128，184 万参数）6000 步 847 秒，1.1311，约 4000 步后过拟合。三条计数基线：均匀 4.39、看前 1 个字符 2.35、看前 3 个字符 1.57。
+- 文档里的 CUDA / PyTorch 对照 2026-12-03 对着官方文档核过。有两条是从文档的定义推出来的、不是原话：`cudnnTransformTensor` 当换轴用，`cudnnSoftmaxBackward` 取 alpha = scale。
+
+## 强化学习（CartPole）的已知约束（改设计前先看）
+
+- 文件：第 1 层 `opencuda/layer1_kernels/cartpole.metal`（`cartpole_step`）、`reinforce.metal`（`sample_actions`、`greedy_actions`、`discounted_returns`、`center_returns`、`weighted_xent_forward` / `backward`）；第 3 层 `opencuda/layer3_rl.py`；第 4 层 `opencuda/layer4_rl.py`；示例 `examples/cartpole.py`；测试 `tests/test_rl.py`。
+- 算法是最简单的 REINFORCE：整局采样、不截断、不自动重置；已结束的环境停着不动、奖励记 0；没有 critic、PPO、GAE。
+- 布局：obs、actions、rewards、随机数一律按环境排 `[N, T]`，第 i 个环境第 t 步在 i·T+t。换成时间优先会悄悄算错。rewards 兼当「这一步算数」的掩码，这只对 CartPole 成立。done 是 0/1 的 float。
+- `center_returns`（减基线）必须先减这一列的最大值再求平均。不能改回「`column_sum` 直接相加再除」：float32 的舍入误差会给每一列加一个 1e-3 量级的共同偏移，整批都走满时信号是 0，噪声被归一化放大成 O(1) 的假梯度。钉住它的测试是 `test_center_returns_when_almost_every_episode_is_full` 和 `test_all_full_batch_gives_zero_gradient`。
+- 整批回报都一样时，loss 和梯度逐位为 0，但 AdamW 仍会按动量走一步（PyTorch 的 Adam 也这样）。
+- 主机只生成随机数（必须直接生成 float32，一次上传）和读回几个求和结果；采样是逆 CDF，精度只有 24 位。
+- `rollout` 要求策略网络输出 `(n, 2)` 的 logits。损失图对全部 n·steps 行做前向，4096 × 500 时约 1.6 GB 显存；反向约占一次更新的 80%。kernel 用 uint 做下标，要求 4·n·steps < 2³²，代码里没检查。
+- 物理 2026-12-03 对着 Gymnasium main 分支的 CartPole-v1 源码逐项核对过（常数、公式、欧拉积分顺序、结束条件、奖励、初始分布、500 步上限都一致），但没有和它的输出对拍（本机没装）。全程 float32，边界上 `2.4f` 和 float64 的 2.4 本来就不同。
+- 方言测试的登记：`cartpole_step` 的 t 要让输入的第 5、7 格（越界动作）落在被读到的那一列；方言测试的输入在 [−1, 1]，走不到出界线，那条线由 `test_cartpole_cuda_comment_reaches_both_limits` 覆盖。读 uint 指针的 kernel 必须在尺寸表里带 `classes`。`tests/test_rl.py` 从 `test_cuda_dialect` import 了 `cuda_snippet`、`device_part`。
+- shader 校验下 `currentAllocatedSize` 会上下跳 4 MB 左右，泄漏测试的显存断言可能偶发失败，那是校验层自己在分配内存，看 DeviceBuffer 的个数。
+- 2026-12-03 的数字（M5 Max，默认配置：4096 个环境、网络 4 → 64 → 2、AdamW lr 0.01、γ 0.99、60 次更新、种子 0）：第 30 次更新平均每局 476.0 步，首次超过 475；第 60 次 499.9；评估贪心 500.00（4096/4096 局走满）、采样 499.99（4094/4096）。种子 1、2 在第 39、36 次更新过 475。用时：复核时 53 秒，之后三次 62 到 77 秒（其中两次开跑前 GPU 上有约 11% 的其他负载），原因没查明，对外写「约一分钟」。训练逐位可复现。
 
 ## 环境
 
 - 解释器：`~/opt/anaconda3/bin/python3`（3.9.13，numpy、pyobjc-core、mlx、pytest 现成）。没经用户同意不装包、不下载。
 - MNIST：`data/mnist/` 下四个 `.gz`（2026-12-03 从 `ossci-datasets.s3.amazonaws.com/mnist` 下载，MD5 与 torchvision 公布的一致；`data/` 不进 git）。`~/torch_data/mnist/raw/` 里那份是没下完的坏文件，别用。读这些文件的 Python 命令加 `-I`，只用 `gzip` + `np.frombuffer` 解析。
+- 语料（都在 `data/`，不进 git）：`philosophy.txt` 是 2026-12-03 经用户同意从 MIT Internet Classics Archive（classics.mit.edu）下载的 5 个文件清理合并成的：柏拉图《理想国》《法律篇》（Jowett 译），亚里士多德《尼各马可伦理学》《形而上学》（Ross 译）、《诗学》（Butcher 译）。原件在 `data/philosophy_raw/`。每部作品的最后 10% 排在文件末尾，所以脚本按连续一段切出的验证集各部都有。译文是公版，但网站对自己的排版声明了版权，文件不进仓库。`zsh_manual.txt` 是 `man zshall | col -b` 的输出，内容取决于生成时的 locale。
 - 跑测试：`python3 -m pytest tests -q`，单进程。加 `MTL_DEBUG_LAYER=1` 再跑一遍是一次便宜的 Metal API 校验。
 - 跑 GPU 重负载（基准、阶梯图）前先 `pgrep` 游戏进程并问用户；小测试不用。
 - 用户没说就不 commit、不 push。
@@ -101,5 +144,8 @@ _Last updated: 2026-12-03_
 2. autograd（第 4 层）+ MNIST 小网络训练——已完成（2026-12-03，283 个测试，1 个 epoch 96.12%）
 3. 矩阵乘阶梯（第 3 层）：朴素 → 线程组共享内存分块 → 寄存器分块 → `simdgroup_matrix` → Metal 4 `matmul2d`（float、half）——已完成（2026-12-03，423 个测试）
 4. CUDA 方言垫片（第 1 层收尾）+ README 写成教程——已完成（2026-12-03，568 个测试；`README.md` 是英文，`README.zh.md` 是中文，两版内容要保持一致）
+5. 小 GPT：批量矩阵乘、因果 softmax、LayerNorm、AdamW——已完成（2026-12-03，721 个测试）
+6. 强化学习：GPU 上并行的 CartPole 环境加 REINFORCE——已完成（2026-12-03，808 个测试）
+7. 去掉「课」的框架（用户要求）：示例文件名去课号、`playground/` 并进 `examples/`，README 按开源项目重组——已完成（2026-12-03）
 
-2026-12-03 用户同意以 MIT 许可证公开，仓库是 `github.com/Justaboringname/open-cuda`（分支 `main`）。横幅里的名字在 `assets/build/gen.py` 顶部的常量里。推送前照例扫一遍个人信息；之后的 commit 和 push 仍然要用户说了才做。
+2026-12-03 用户同意以 MIT 许可证公开，仓库是 `github.com/Justaboringname/open-cuda`（分支 `main`）。横幅里的名字在 `assets/build/gen.py` 顶部的常量里。推送前照例扫一遍个人信息；之后的 commit 和 push 仍然要用户说了才做。对外的数字（2026-12-03 晚）：kernel 文件 18 个，方言测试覆盖 16 个文件 31 个 kernel，测试 808 个。

@@ -99,11 +99,33 @@ def test_pointers_in_bodies_get_device():
 
 
 def test_math_renames():
-    """规则 8:六个函数去掉 f;别的带 f 的不改名(powf 交给 Metal 报错)。"""
+    """规则 8:六个函数去掉 f;别的带 f 的不改名(powf 交给 Metal 报错)。后加的 sinf、cosf 见下一个测试。"""
     out = msl("__device__ float g(float x) { return expf(x) + logf(x) + sqrtf(x) + fabsf(x)"
               " + fmaxf(x, 0.0f) + fminf(x, 1.0f) + powf(x, 2.0f); }")
     assert out == ("float g(float x) { return exp(x) + log(x) + sqrt(x) + fabs(x)"
                    " + fmax(x, 0.0f) + fmin(x, 1.0f) + powf(x, 2.0f); }")
+
+
+def test_sin_cos():
+    """规则 8 的 sinf、cosf(强化学习的 cartpole.metal 要用,2026-12-03 加的),和另外六个待遇一样:去掉 f;开头的 using
+    引入它们;不许拿 sin、cos 当宏名、函数名;tanf 这样没列出的照旧交给 Metal 报错。在 GPU 上跑,和手写 MSL 的
+    sin、cos(都是 metal_stdlib 的精确版)逐位相同,包括大的参数和 NaN、±∞。"""
+    assert msl("__device__ float g(float x) { return sinf(x) * cosf(x) + tanf(x); }") == \
+        "float g(float x) { return sin(x) * cos(x) + tanf(x); }"
+    assert "using metal::sin;" in HEAD and "using metal::cos;" in HEAD
+    rejects("#define sin(x) x\n", 1, "垫片自己要用")
+    rejects("__device__ float cos(int k) { return 0.0f; }", 1, "垫片自己要用")
+    body = ("{\n    for (unsigned int i = 0; i < 8; ++i) {\n"
+            "        y[8 + i] = sinf(y[i]);\n        y[16 + i] = cosf(y[i]);\n    }\n}")
+    cuda = rt.compile_cuda("__global__ void f(float* y)\n" + body, "sin cos")
+    hand = rt.compile("#include <metal_stdlib>\nkernel void f(device float* y [[buffer(0)]])\n"
+                      + body.replace("sinf", "metal::sin").replace("cosf", "metal::cos"), "sin cos")
+    x = np.array([0.5, -2.0, 0.2094395, 100.0, 1e4, np.nan, np.inf, -np.inf], np.float32)
+    got, want = (run_one_thread(m, np.concatenate([x, np.zeros(16, np.float32)])) for m in (cuda, hand))
+    np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
+    x64 = x[:5].astype(np.float64)
+    np.testing.assert_allclose(got[np.r_[8:13, 16:21]], np.concatenate([np.sin(x64), np.cos(x64)]), rtol=1e-6, atol=1e-6)
+    assert np.isnan(got[np.r_[13:16, 21:24]]).all()   # NaN、±∞ 进去,NaN 出来
 
 
 def test_define_kept_and_rewritten():
@@ -143,7 +165,7 @@ def test_user_function_named_like_an_msl_one():
 
 
 def test_only_rule_8_math_functions():
-    """数学函数只引入规则 8 的六个,别的 Metal 报 undeclared identifier,不会悄悄换成 MSL 的同名函数。"""
+    """数学函数只引入规则 8 的八个,别的 Metal 报 undeclared identifier,不会悄悄换成 MSL 的同名函数。"""
     with pytest.raises(rt.CompileError, match="undeclared identifier 'floor'"):
         rt.compile_cuda("__global__ void f(float* y)\n{\n    y[0] = floor(y[0]);\n}", "floor")
 
@@ -176,7 +198,10 @@ SKIPPED = {
 }
 # 片段里没有自己那条 <<<>>> 的 kernel,沿用同一文件里哪个 kernel 的发射参数(它们管的元素个数相同)
 BORROWED_LAUNCH = {"mul": "add", "relu": "add", "relu_backward": "add", "fill": "add",
-                   "softmax_xent_backward": "softmax_xent_forward"}
+                   "softmax_xent_backward": "softmax_xent_forward",
+                   "causal_softmax_backward": "causal_softmax_forward", "layernorm_backward": "layernorm_forward",
+                   "greedy_actions": "sample_actions", "discounted_returns": "sample_actions",   # 强化学习
+                   "weighted_xent_backward": "weighted_xent_forward"}
 # 每个 kernel 试几组尺寸,都不整除各自的 block
 N1 = [{"n": 1}, {"n": 1000}, {"n": 70001}]
 RC = [{"rows": 37, "cols": 10}, {"rows": 300, "cols": 129}]
@@ -186,8 +211,26 @@ SIZES = dict.fromkeys(["saxpy", "add", "mul", "relu", "relu_backward", "fill", "
 SIZES.update(add_bias=RC, column_sum=RC + [{"rows": 1000, "cols": 3}], transpose=RC,
              softmax_xent_forward=XENT, softmax_xent_backward=XENT)
 SIZES.update(dict.fromkeys(["matmul_uncoalesced", "matmul_naive", "matmul_smem", "matmul_reg1d", "matmul_reg2d"], MNK))
-FLOATS = {"a": np.float32(1.75), "value": np.float32(1.5), "scale": np.float32(0.125)}   # float 标量按参数名取值
-WITH_SPECIALS = {"relu", "relu_backward", "softmax_xent_forward", "softmax_xent_backward"}   # 输入里掺 NaN 和 0
+# GPT 的 kernel:bmm 的步长也是 uint 参数,也从这里取,一组不转置 A、转置 B,一组反过来;尺寸之积定了 buffer 长度,所以取小的
+SIZES.update(dict.fromkeys(["causal_softmax_forward", "causal_softmax_backward", "layernorm_forward",
+                            "layernorm_backward"], RC), adamw=N1,
+             permute0213=[{"n0": 2, "n1": 7, "n2": 3, "n3": 5}, {"n0": 3, "n1": 64, "n2": 4, "n3": 33}],
+             bmm=[{"batch": 3, "M": 13, "N": 7, "K": 9, "rs_a": 9, "cs_a": 1, "rs_b": 1, "cs_b": 9},
+                  {"batch": 2, "M": 17, "N": 5, "K": 6, "rs_a": 1, "cs_a": 17, "rs_b": 5, "cs_b": 1}])
+# 强化学习的 kernel:t 是第几步,要小于 steps;[n, steps] 的表和 [n, classes] 的 logits 都不超过尺寸之积
+STEPS = [{"n": 37, "classes": 3, "steps": 10, "t": 9}, {"n": 300, "classes": 7, "steps": 5, "t": 1}]
+SIZES.update(sample_actions=STEPS, greedy_actions=STEPS, weighted_xent_forward=XENT, weighted_xent_backward=XENT,
+             **dict.fromkeys(["discounted_returns", "center_returns"], [{"n": 37, "steps": 10}, {"n": 300, "steps": 129}]))
+# cartpole_step 的 actions 是 uint 指针,make_inputs 按 classes 造:取 2,即 0、1 两种动作,第 5、7 格放越界的 2 和
+# 2^32 - 1(只有 1 往右推)。t 选得让这两格正好在第 t 列(5 = 0·7 + 5,7 = 1·5 + 2),不然 kernel 读不到它们。
+# obs 要 4·n·steps 个元素,所以 t·classes ≥ 4
+SIZES.update(cartpole_step=[{"n": 37, "steps": 7, "t": 5, "classes": 2}, {"n": 1000, "steps": 5, "t": 2, "classes": 2}])
+FLOATS = {"a": np.float32(1.75), "value": np.float32(1.5), "scale": np.float32(0.125),   # float 标量按参数名取值
+          "lr": np.float32(0.01), "beta1": np.float32(0.9), "beta2": np.float32(0.999), "eps": np.float32(1e-8),
+          "weight_decay": np.float32(0.01), "bc1": np.float32(0.19), "bc2": np.float32(0.002),
+          "discount": np.float32(0.9)}
+WITH_SPECIALS = {"relu", "relu_backward", "softmax_xent_forward", "softmax_xent_backward",
+                 "sample_actions", "weighted_xent_forward", "weighted_xent_backward"}   # 输入里掺 NaN 和 0
 
 
 def cuda_snippet(filename, marker=MARKER):
@@ -276,7 +319,7 @@ def pointers(source, kernel):
 def make_inputs(params, pointer_names, sizes, specials, seed):
     """按参数造输入:指针参数给数组,标量按名字从 sizes、FLOATS 里取。每块 buffer 都开「尺寸之积 + 1024」个元素,
     不管 kernel 实际用多少,输出也先填满随机数:两边谁写出了界、少写了、多写了,整块比较时都对不上。
-    uint 指针只有 softmax 的 labels:填 [0, classes),再放两个越界的,走 NaN 那条路。"""
+    uint 指针(交叉熵的 labels,强化学习的 actions)都这样造:填 [0, classes),第 5、7 格放两个越界的,走 NaN 那条路。"""
     rng = np.random.default_rng(seed)
     length = int(np.prod(list(sizes.values()))) + 1024
     host = []
@@ -372,7 +415,11 @@ def test_one_d_kernels_also_run_with_block_96():
     """哪些 kernel 认作一维、会多跑一遍 block = 96,钉住:分块的矩阵乘和二维的 transpose 不在内。"""
     assert {k for f, k in KERNELS if one_d_work(f, k)} == {
         "saxpy", "add", "mul", "relu", "relu_backward", "fill", "add_bias", "column_sum", "reduce_sum",
-        "softmax_xent_forward", "softmax_xent_backward"}
+        "softmax_xent_forward", "softmax_xent_backward",
+        "permute0213", "causal_softmax_forward", "causal_softmax_backward", "layernorm_forward",
+        "layernorm_backward", "adamw",   # GPT
+        "sample_actions", "greedy_actions", "discounted_returns", "center_returns",
+        "weighted_xent_forward", "weighted_xent_backward", "cartpole_step"}   # 强化学习
 
 
 def test_launch_lines_parse():

@@ -29,11 +29,11 @@ REPO = os.path.dirname(OUT)
 # ============================================================================
 NAME = "Open CUDA"         # project name (the Python package is `opencuda`)
 NAME_GLOSS = ""            # optional small text shown after NAME
-EYEBROW = "TEACHING PROJECT · METAL"
+EYEBROW = "OPEN SOURCE · APPLE SILICON"
 SUBTITLE = [               # 1-3 lines, <= ~34 characters each
-    "CUDA's four layers, each built tiny,",
-    "on the Apple GPU (Metal).",
-    "Wired top to bottom; trains MNIST.",
+    "A CUDA-like stack, written from",
+    "scratch on Metal: pre-training",
+    "and RL on your own Mac.",
 ]
 # Hero diagram: (layer number, layer, what CUDA calls it), top to bottom.
 HERO_LAYERS = [("4", "framework", "PyTorch"), ("3", "library", "cuBLAS"),
