@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
-  <img src="assets/hero-light.svg" width="100%" alt="Open CUDA, a CUDA-like stack for Apple silicon, written from scratch on Metal: pre-training and RL on your own Mac. The four layers and what CUDA calls them: 4 framework, PyTorch; 3 library, cuBLAS; 2 runtime, libcudart; 1 kernel, a __global__ function.">
+  <img src="assets/hero-light.svg" width="100%" alt="OpenCUDA, a CUDA-like stack for Apple silicon, written from scratch on Metal: pre-training and RL on your own Mac. The four layers and what CUDA calls them: 4 framework, PyTorch; 3 library, cuBLAS; 2 runtime, libcudart; 1 kernel, a __global__ function.">
 </picture>
 
 <br>
@@ -18,7 +18,7 @@
 
 </div>
 
-Open CUDA is an open-source, CUDA-like GPU stack for Apple silicon, written from scratch: its own infrastructure for small-scale pre-training and reinforcement learning on the Apple GPU. It has the same four layers as the CUDA stack (kernels, a runtime, libraries, a framework), built on Metal. On an M5 Max it trains an MNIST classifier to 96.12% in about a second, pre-trains a character-level GPT in under two minutes, and teaches a policy to balance CartPole in about a minute with 4,096 environments simulated in parallel on the GPU.
+OpenCUDA is an open-source, CUDA-like GPU stack for Apple silicon, written from scratch: its own infrastructure for small-scale pre-training and reinforcement learning on the Apple GPU. It has the same four layers as the CUDA stack (kernels, a runtime, libraries, a framework), built on Metal. On an M5 Max it trains an MNIST classifier to 96.12% in about a second, pre-trains a character-level GPT in under two minutes, and teaches a policy to balance CartPole in about a minute with 4,096 environments simulated in parallel on the GPU.
 
 Written by Claude Mythos 5.2; see [Who wrote this](#who-wrote-this).
 
@@ -37,7 +37,7 @@ The code's comments, docstrings and program output are in Chinese. This README i
 It is an open-source GPU compute stack for Apple silicon, organized in the same layers as CUDA, with what it takes to pre-train small models and to do reinforcement learning on the GPU. It is an independent implementation written from scratch: it shares no code with NVIDIA's CUDA, and it cannot run existing CUDA binaries.
 
 - **What it is.** Kernels written in Metal Shading Language (MSL, the C++-based language Metal kernels are written in), a runtime built on the Metal API, libraries of operations, and a framework with autograd, layers and optimizers; on top of them, a small GPT and a CartPole environment that runs on the GPU for reinforcement learning. Counting comments but not tests, examples or the benchmark, the four core layers are about 2,400 lines of Python and MSL, the GPT parts about 700 and the RL parts about 570. That is enough to train three models end to end on the GPU: a two-layer network on MNIST, a small GPT and a CartPole policy. Every kernel file shows the equivalent CUDA next to the Metal code, and every runtime function says which CUDA call it stands for, so the code is easy to follow for anyone who knows CUDA, and meant to be read top to bottom.
-- **What it doesn't do.** It can't run existing CUDA programs: neither CUDA binaries nor unmodified CUDA projects (PyTorch's CUDA backend, for example). The CUDA dialect shim translates only a deliberately small subset of CUDA C++, to show how thin the difference is, not to run real programs. If you want existing CUDA code to run on a Mac, look at [CuMetal](https://github.com/Lulzx/cuda-metal), which compiles supported CUDA C++ and PTX into Metal kernels, and [mvcc](https://github.com/doximity/mvcc), an nvcc-compatible compiler plus a CUDA runtime built on Metal 4. Open CUDA is also small on purpose: only a handful of operations, float32 only, one GPU.
+- **What it doesn't do.** It can't run existing CUDA programs: neither CUDA binaries nor unmodified CUDA projects (PyTorch's CUDA backend, for example). The CUDA dialect shim translates only a deliberately small subset of CUDA C++, to show how thin the difference is, not to run real programs. If you want existing CUDA code to run on a Mac, look at [CuMetal](https://github.com/Lulzx/cuda-metal), which compiles supported CUDA C++ and PTX into Metal kernels, and [mvcc](https://github.com/doximity/mvcc), an nvcc-compatible compiler plus a CUDA runtime built on Metal 4. OpenCUDA is also small on purpose: only a handful of operations, float32 only, one GPU.
 - **The name.** *Open* means open source: everything from the kernels up is in this repository, under the MIT license. The Python package is `opencuda`.
 - **Trademarks.** CUDA is a trademark of NVIDIA Corporation; the name uses it only to say which stack this project's layers mirror. The project is not affiliated with or endorsed by NVIDIA or Apple.
 

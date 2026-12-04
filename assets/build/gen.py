@@ -27,7 +27,7 @@ REPO = os.path.dirname(OUT)
 # ============================================================================
 # Words. Change the name here and re-run; nothing else needs editing.
 # ============================================================================
-NAME = "Open CUDA"         # project name (the Python package is `opencuda`)
+NAME = "OpenCUDA"         # project name (the Python package is `opencuda`)
 NAME_GLOSS = ""            # optional small text shown after NAME
 EYEBROW = "OPEN SOURCE · APPLE SILICON"
 SUBTITLE = [               # 1-3 lines, <= ~34 characters each

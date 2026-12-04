@@ -1,8 +1,8 @@
-# Open CUDA — CLAUDE.md
+# OpenCUDA — CLAUDE.md
 
 _Last updated: 2026-12-03_
 
-项目名是 **Open CUDA**（2026-12-03 用户定的）。Python 包名 `opencuda`，本地目录仍是 `~/Projects/shuqie`（`shuqie`「竖切」是早先的工作名）。CUDA 是 NVIDIA 商标。
+项目名是 **OpenCUDA**（2026-12-03 用户定的；连写，中间没有空格，用户当天专门纠正过「Open CUDA」的写法）。Python 包名 `opencuda`，本地目录仍是 `~/Projects/shuqie`（`shuqie`「竖切」是早先的工作名）。CUDA 是 NVIDIA 商标。
 
 **定位（2026-12-03 用户定的，原话「这个就是开源版 CUDA，可以允许用户在自己的 Apple Silicon 上训练小模型」）。** 对外写成 Apple Silicon 上的开源版 CUDA，重点是能在自己的 Mac 上训练小模型。别再把它写成「只是教学项目」，也别把 Open 解释成「打开来看」：Open 就是开源。事实部分照旧要写清楚：它是从头独立实现的，不能运行现成的 CUDA 程序或二进制，和 NVIDIA 没有关系；README 里「不能做什么」和「商标」两条要一直留着，不许写出「能跑 CUDA 程序」的意思。
 
