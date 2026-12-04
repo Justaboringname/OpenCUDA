@@ -38,7 +38,7 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 - 上层只调下一层：4 → 3 → 2 → 1。计算路径里不许出现 MLX、MPS、Accelerate、PyTorch，也不许用 numpy 做运算。numpy 只用来在主机端装数据和当测试参照；MLX 只允许出现在 `tests/` 里当对拍参照，以及在 `bench/` 里当性能参照线。
 - 第 2 层直接调 Metal API，不用 `mx.fast.metal_kernel`，否则这层等于没做。
 - 每个 kernel 文件顶部用注释放等价的 CUDA 写法；第 2 层每个公开函数的 docstring 写明它对应哪个 CUDA 调用。对照写错了算 bug。
-- 代码是给人读的：四层加起来约 2,500 行的预算（不含测试），宁可少功能。这个预算只管核心四层（kernel、运行时、库、框架里最初的那批文件）：2026-12-04 时是 2,500 行，**正好到顶**，再加一行都要先删一行。GPT 的 5 个文件单算，预算 800 行，现在 731 行；强化学习的 4 个文件单算，预算 600 行，现在 574 行；混合精度的 3 个文件单算，预算 300 行，现在 268 行（所以对整个 `opencuda/` 数行数会得到约 4,070）。Python 3.9 兼容。
+- 代码是给人读的：**现在的目标是性能**（2026-12-04 用户原话大意：现在没有任何限制，只希望它不断提升性能，能优化多少算多少）。一版一版往下做，每版都量速度；正确性不让步：测试全过、训练出来的 loss 和之前等价才算数。**行数没有上限**：早先这里写的「核心四层 2,500 行预算」以及 GPT 800、强化学习 600、混合精度 300 的分项预算，都是 Claude 自己写进来的，不是用户定的；2026-12-04 用户明确说没规定过，全部作废，不要再拿行数当理由否掉一个改动。行数只作记录（不含测试）：2026-12-04 核心四层（kernel、运行时、库、框架里最初的那批文件）2,500 行，GPT 的 5 个文件 731 行，强化学习的 4 个文件 574 行，混合精度的 3 个文件 268 行（整个 `opencuda/` 约 4,070）。Python 3.9 兼容。
 - Apple GPU 没有 fp64，全程 float32；遇到 float64 输入要报清楚的错。
 - 每个 kernel 都要有和 numpy 的对拍测试，包含元素数不整除 block 大小的形状，以及 block 不是 2 的幂的情况。（`simdgroup`、`mpp`、`mpp_half` 三个矩阵乘 kernel 例外：它们必须正好 128 个线程，见「矩阵乘阶梯的已知约束」。）
 
@@ -62,7 +62,7 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 - 回收的 buffer 里是旧数据，新分配的是全 0。kernel 和第 3 层函数必须把输出整块写满，不能指望一开始是 0。钉住它的是 `test_poisoned_cache_changes_nothing`（回收的 buffer 先填满 0xFF 再交出去，MNIST、GPT、强化学习的结果要和关缓存时逐位相同）；新加 kernel 后把它的用法加进那个测试的负载里。
 - 回收的 buffer 可能还被排队中的 kernel 读写着。GPU 一侧靠 tracked 资源按提交顺序排队（`test_reused_buffer_waits_for_queued_work`）；主机一侧，`memcpy_htod` 和 `view()` 都先 `synchronize()`（`view()` 那一步是独立复核发现缺了之后补的，`test_view_of_reused_buffer_waits_for_queued_work` 钉住，别删）。给出过 `view()` 的 buffer 打了 `_viewed` 标记，析构时不进缓存；`memcpy_*` 内部用不打标记的 `_host()`。
 - 代价和两个上限：立即复用会制造假依赖，本来能在 GPU 上重叠的 kernel 被串成一条。没有单块上限时 CartPole 慢 13%（52 秒对 46 秒），所以超过 `CACHE_BLOCK_LIMIT`（256 MB）的单块不缓存，加上后 45 秒。用 `naive` 矩阵乘训练 GPT 仍慢 5% 到 9%（kernel 跑得久，假依赖更贵）；`mpp`、`half` 快 1.1 到 2.7 倍。总上限 `CACHE_LIMIT` 取 `recommendedMaxWorkingSetSize` 的四分之一（本机 7.0 GiB），测试里把它设成 0 就是关缓存。
-- 试过没采用的「延后复用」（buffer 放回时记下已提交到第几个 command buffer，等它们都跑完才再发出去；只做了进程内原型）：`naive` 不再变慢，`mpp`、`half` 的收益基本保留，但 CartPole 仍比不缓存慢约 11%，原因没查明，而且第 2 层要多约 15 行，核心预算放不下。
+- 试过没采用的「延后复用」（buffer 放回时记下已提交到第几个 command buffer，等它们都跑完才再发出去；只做了进程内原型）：`naive` 不再变慢，`mpp`、`half` 的收益基本保留，但 CartPole 仍比不缓存慢约 11%，原因没查明；第 2 层要多约 15 行。当时否掉它的理由之一是「核心预算放不下」，行数上限作废后这条不再成立：要重新考虑它，先查清 CartPole 为什么变慢。
 - 没做：分配失败时先清缓存再重试（PyTorch 的缓存分配器会这样）；没有淘汰，用不到的桶一直占着直到 `empty_cache()`，只靠总上限兜底。
 - 泄漏测试量显存前要先 `empty_cache()`，DeviceBuffer 个数照旧也查。
 
@@ -179,7 +179,7 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 - 语料（都在 `data/`，不进 git）：`philosophy.txt` 是 2026-12-03 经用户同意从 MIT Internet Classics Archive（classics.mit.edu）下载的 5 个文件清理合并成的：柏拉图《理想国》《法律篇》（Jowett 译），亚里士多德《尼各马可伦理学》《形而上学》（Ross 译）、《诗学》（Butcher 译）。原件在 `data/philosophy_raw/`。每部作品的最后 10% 排在文件末尾，所以脚本按连续一段切出的验证集各部都有。译文是公版，但网站对自己的排版声明了版权，文件不进仓库。`zsh_manual.txt` 是 `man zshall | col -b` 的输出，内容取决于生成时的 locale。
 - 跑测试：`python3 -m pytest tests -q`，单进程。加 `MTL_DEBUG_LAYER=1` 再跑一遍是一次便宜的 Metal API 校验。
 - 跑 GPU 重负载（基准、阶梯图）前先 `pgrep` 游戏进程并问用户；小测试不用。
-- 用户没说就不 commit、不 push。
+- 用户没说就不 commit、不 push。例外（2026-12-04 用户同意，只管这一轮性能迭代）：性能优化每一版验证通过后直接本地 commit；push 仍然要用户说了才做。
 
 ## 路线
 
@@ -193,4 +193,4 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 8. GPT 存取权重：训练一次之后直接加载、给开头续写——已完成（2026-12-03，811 个测试）
 9. 训练提速：`column_sum` 分段求和、混合精度（half 的 `matmul2d`，推断用上 Neural Accelerator）、第 2 层的缓存分配器——已完成（2026-12-04，917 个测试；实现和独立复核由 Opus 5.5 子 agent 做，复核提的 8 条里改了 7 条，「分配失败先清缓存再重试」没做）
 
-2026-12-03 用户同意以 MIT 许可证公开，仓库是 `github.com/Justaboringname/OpenCUDA`（分支 `main`；2026-12-03 晚从 `open-cuda` 改名，旧地址会跳转）。横幅里的名字在 `assets/build/gen.py` 顶部的常量里。推送前照例扫一遍个人信息；之后的 commit 和 push 仍然要用户说了才做。对外的数字（2026-12-04）：kernel 文件 19 个，方言测试覆盖 16 个文件 31 个 kernel（跳过 3 个文件：`matmul_simdgroup.metal`、`matmul_mpp.metal`、`half.metal`），测试 917 个。公开仓库里是 2026-12-03 晚推上去的那一版（811 个测试）；第 9 项的改动 2026-12-04 写完时还没提交。
+2026-12-03 用户同意以 MIT 许可证公开，仓库是 `github.com/Justaboringname/OpenCUDA`（分支 `main`；2026-12-03 晚从 `open-cuda` 改名，旧地址会跳转）。横幅里的名字在 `assets/build/gen.py` 顶部的常量里。推送前照例扫一遍个人信息；之后的 commit 和 push 仍然要用户说了才做。对外的数字（2026-12-04）：kernel 文件 19 个，方言测试覆盖 16 个文件 31 个 kernel（跳过 3 个文件：`matmul_simdgroup.metal`、`matmul_mpp.metal`、`half.metal`），测试 917 个。第 9 项的改动 2026-12-04 已提交并推送（`b9b59be`，917 个测试），公开仓库停在这一版；之后性能迭代的提交只在本地。
