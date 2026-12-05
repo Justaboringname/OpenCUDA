@@ -20,7 +20,7 @@
 
 </div>
 
-OpenCUDA 是在 Apple Silicon 上从头自己写的一套做 AI 预训练和强化学习的基础设施,类似于 CUDA,开源。它和 CUDA 技术栈一样分四层(kernel、运行时、库、框架),建在 Metal 上。在 M5 Max 上,它约 1 秒把一个 MNIST 分类器训练到 96.12%,约 40 秒预训练出一个字符级 GPT,约 45 秒教会一个策略网络玩 CartPole(4,096 个环境在 GPU 上并行仿真)。
+OpenCUDA 是在 Apple Silicon 上从头自己写的一套做 AI 预训练和强化学习的基础设施,类似于 CUDA,开源。它和 CUDA 技术栈一样分四层(kernel、运行时、库、框架),建在 Metal 上。在 M5 Max 上,它约 1 秒把一个 MNIST 分类器训练到 96.12%,约 8 秒预训练出一个字符级 GPT,约 12 秒教会一个策略网络玩 CartPole(4,096 个环境在 GPU 上并行仿真)。
 
 这个项目是 Claude Mythos 5.2 写的,见[这是谁写的](#这是谁写的)。
 
@@ -29,8 +29,8 @@ OpenCUDA 是在 Apple Silicon 上从头自己写的一套做 AI 预训练和强�
 ## 能做什么
 
 - **训练 MNIST 分类器。** 一个 784 → 128 → 10 的网络,1 个 epoch 约 1 秒,测试集准确率 96.12%;前向、反向、参数更新全在 GPU 上。见[训练一个 MNIST 分类器](#训练一个-mnist-分类器)。
-- **预训练一个小 GPT。** 一个 624,081 个参数的字符级 GPT,在 256 万字符的柏拉图和亚里士多德上训练 3,000 步,用 37.7 秒,验证集 loss 1.2206 nat;只看前 3 个字符的计数表是 1.5704。训练默认用混合精度:矩阵乘的两个输入转成 half,用 Metal 4 的 `matmul2d` 乘,其余照旧是 float32。见[预训练一个小 GPT](#预训练一个小-gpt) 和[训练速度](#训练速度)。
-- **环境也在 GPU 上的强化学习。** 4,096 个 CartPole 环境在 GPU 上并行仿真,策略网络用 REINFORCE 学。种子 0 时,第 30 次更新平均每局步数首次超过 475(Gymnasium 给 CartPole-v1 登记的奖励门槛);60 次更新约 45 秒,之后每步取概率最大的动作,在 4,096 局全新的测试里全部撑满 500 步;种子 1、2 分别在第 39、36 次更新过 475。见[强化学习](#强化学习4096-个-cartpole-环境)。
+- **预训练一个小 GPT。** 一个 624,081 个参数的字符级 GPT,在 256 万字符的柏拉图和亚里士多德上训练 3,000 步,用 7.2 秒,验证集 loss 1.2206 nat;只看前 3 个字符的计数表是 1.5704。训练默认用混合精度:矩阵乘的两个输入转成 half,用 Metal 4 的 `matmul2d` 乘,其余照旧是 float32。见[预训练一个小 GPT](#预训练一个小-gpt) 和[训练速度](#训练速度)。
+- **环境也在 GPU 上的强化学习。** 4,096 个 CartPole 环境在 GPU 上并行仿真,策略网络用 REINFORCE 学。种子 0 时,第 30 次更新平均每局步数首次超过 475(Gymnasium 给 CartPole-v1 登记的奖励门槛);60 次更新约 12 秒,之后每步取概率最大的动作,在 4,096 局全新的测试里全部撑满 500 步;种子 1、2 分别在第 39、36 次更新过 475。见[强化学习](#强化学习4096-个-cartpole-环境)。
 - **自己写 kernel,** 用 Metal Shading Language 写,或者用一小块 CUDA C++ 子集写、由垫片翻成 MSL。见[写一个 kernel](#写一个-kernelsaxpy) 和[用 CUDA C++ 写 kernel](#用-cuda-c-写-kernel方言垫片)。
 - **矩阵乘最高 32,581 GFLOP/s。** 同一个矩阵乘写成八种,从最朴素的 1,107 GFLOP/s 到 Metal 4 的 `matmul2d` 在半精度输入上的 32,581(N = 2048,M5 Max)。最快的那一种用上了 M5 的 Neural Accelerator,这是从吞吐推断的,没有观测到。见[性能](#性能矩阵乘的八种写法)。
 
@@ -71,8 +71,8 @@ python3 -m pytest tests/test_runtime.py -q -k test_malloc_free_does_not_leak
 |:--|:--|:--|:--|
 | [写一个 kernel:SAXPY](#写一个-kernelsaxpy) | `python3 examples/saxpy.py` | 约 0.2 秒 | 对一百万个 float 算 `y = a·x + y`,和 numpy 对拍 |
 | [训练一个 MNIST 分类器](#训练一个-mnist-分类器) | `python3 -I examples/mnist_mlp.py` | 训练约 1 秒 | 1 个 epoch 后测试集准确率 96.12% |
-| [预训练一个小 GPT](#预训练一个小-gpt) | `python3 -I examples/tiny_gpt.py --text data/philosophy.txt` | 训练 37.7 秒 | 验证集 loss 1.2206 nat,外加生成的 500 个字符 |
-| [强化学习](#强化学习4096-个-cartpole-环境) | `python3 -I examples/cartpole.py` | 约 45 秒 | 一个能把 CartPole 撑满 500 步的策略 |
+| [预训练一个小 GPT](#预训练一个小-gpt) | `python3 -I examples/tiny_gpt.py --text data/philosophy.txt` | 训练约 7 秒 | 验证集 loss 1.2206 nat,外加生成的 500 个字符 |
+| [强化学习](#强化学习4096-个-cartpole-环境) | `python3 -I examples/cartpole.py` | 约 12 秒 | 一个能把 CartPole 撑满 500 步的策略 |
 | [用 CUDA C++ 写 kernel](#用-cuda-c-写-kernel方言垫片) | `python3 examples/cuda_dialect.py` | 约 0.2 秒 | CUDA 逐行翻成 MSL,运行,再和手写的 MSL 比 |
 | [画 Mandelbrot 集](#画-mandelbrot-集) | `python3 -B examples/mandelbrot.py` | 不到 1 秒 | `examples/out/` 里两张 1920×1280 的 PNG |
 | [造词模型](#造词模型) | `python3 -B examples/words.py` | 约 1 分钟 | 造出来的 30 个词 |
@@ -248,7 +248,7 @@ python3 -I examples/mnist_mlp.py
 
 ```text
 训练样本 60000,测试样本 10000,batch 64,lr 0.1,epochs 1
-epoch 1:平均 loss 0.2636,训练 0.8 秒(78360 样本/秒)
+epoch 1:平均 loss 0.2636,训练 0.5 秒(119349 样本/秒)
 测试集准确率:96.12%(9612 / 10000)
 ```
 
@@ -340,7 +340,7 @@ return self.head(self.ln_f(x))
 每个块是 pre-LN,和 GPT-2 一样:先 `x = x + 注意力(LN1(x))`,再 `x = x + MLP(LN2(x))`,MLP 是 Linear(C, 4C) → ReLU → Linear(4C, C)。
 
 - **参数。** `--text`、`--steps`(默认 3000)、`--lr`(峰值,默认 3e-3)、`--batch`、`--context`、`--width`、`--heads`、`--layers`、`--eval-every`(默认 500)、`--chars`(最后生成多少个字符,默认 500)、`--temperature`(默认 0.8)、`--seed`(生成时抽样的种子,默认 3)、`--prompt`(生成从这段文字接着写,不给就从一个换行开始)、`--save`(训练完权重存到哪,默认 `examples/out/tiny_gpt.npz`,给空字符串就不存)、`--load`(不训练,读存下的权重直接生成)、`--matmul`(训练用的矩阵乘后端,默认 `half`,见[训练速度](#训练速度);也可以选矩阵乘基准测试里的后端,比如全程 float32 的 `naive`、`mpp`;`half` 和 `mpp` 要 macOS 26 以上)。
-- **`--matmul` 只管训练。** 它管训练和训练中的评估;最后的生成一律用 `naive`。生成一次只算一条序列,时间花在发射 kernel 的次数上,half 多出来的转换反而让它变慢:2,000 个字符,half 要 6.7 秒,`naive` 4.5 秒。生成不看 `--matmul`,所以不管训练用哪个后端,读回权重生成的文字都和训练完直接生成的逐字节相同。
+- **`--matmul` 只管训练。** 它管训练和训练中的评估;最后的生成一律用 `naive`。生成一次只算一条序列,时间花在发射 kernel 的次数上,half 多出来的转换反而让它变慢(混合精度刚接上时量的:2,000 个字符,half 要 6.7 秒,`naive` 4.5 秒;之后两边都快了,没有重量)。生成不看 `--matmul`,所以不管训练用哪个后端,读回权重生成的文字都和训练完直接生成的逐字节相同。
 - **验证集怎么切。** 文本的前 90% 训练、后 10% 验证,按连续的一段切,不打乱。
 
 #### 注意力拆成普通的 kernel
@@ -405,7 +405,7 @@ return self.proj(merge_heads(bmm(weights, v), batch))      # (B·H, T, D) → [B
 
 在 M5 Max(macOS 27.2.1)上用 `data/philosophy.txt` 测。loss 的单位是 nat,越低越好。
 
-**默认配置**(上面那条命令,训练用默认的 `--matmul half`)。3,000 个训练步用了 37.7 秒,不含中间的评估:每秒 79.7 步,约 32.6 万个字符;整条命令连评估和生成约 40 秒。在整个验证集上,每一行都是同一批字符:
+**默认配置**(上面那条命令,训练用默认的 `--matmul half`)。3,000 个训练步用了 7.2 秒,不含中间的评估:每秒 419.6 步,约 172 万个字符;整条命令连评估和生成约 8 秒。在整个验证集上,每一行都是同一批字符:
 
 | 模型 | 验证集 loss |
 |:--|--:|
@@ -420,55 +420,65 @@ return self.proj(merge_heads(bmm(weights, v), batch))      # (B·H, T, D) → [B
 
 | 第几步 | 500 | 1,000 | 1,500 | 2,000 | 2,500 | 3,000 |
 |:--|--:|--:|--:|--:|--:|--:|
-| 那一段上的验证 loss | 1.5448 | 1.3854 | 1.3183 | 1.2783 | 1.2522 | 1.2357 |
+| 那一段上的验证 loss | 1.5481 | 1.3882 | 1.3210 | 1.2780 | 1.2533 | 1.2362 |
 
 生成的文字的开头,温度 0.8(打分先除以 0.8 再做 softmax,可能性大的字符会更容易被抽中一点),原样照录:
 
 ```text
-Ath. I said, that if he is also the state, but the rest of friends which are
-difference, in the essence of some hands to the man is a mean in
-an accordances of them, and the intermediate relations of the right
-to be good for the form of all strain, in respects in the motion
-gopt of any other things arides and is this always occupate cases in
-his ground in any one only that a sacrifice. Further, if the excess
-are only able to declare; but some has no reformed to act if they are
+3 "
+
+"Again, to speak of substance?
+I have mention of men also well; for again, both concerned with regard to science to the
+man is a man man do for such pyllo beguidant of the most spocritician
+of the other sciences and most men who is always in our opinions;
+and this right is also to good and the fault, and such shoepher friendship
+from means, and are praised of the same alternal things and present and
+husband of come from kinds of life, to have not do no dishonour friends,
 ```
 
-"Ath." 是《法律篇》里雅典客人的发言标记。
+同样的命令跑两次,除了报用时的那几个数,输出逐字节相同。换成全程 float32 的后端,同样 3,000 步:`--matmul mpp` 训练 26.1 秒,loss 1.2202;`--matmul naive` 81.6 秒,1.2202。
 
-同样的命令跑两次,除了报用时的那几个数,输出逐字节相同。换成全程 float32 的后端,同样 3,000 步:`--matmul mpp` 训练 34.4 秒,loss 1.2202;`--matmul naive` 88.7 秒,1.2202。在这个最小的配置上,`mpp` 比 half 还快一点,原因见[训练速度](#训练速度)。
-
-**大一点的配置**,`--steps 6000 --context 128 --width 192 --heads 6 --layers 4`:参数 1,835,601 个,训练 113.3 秒(每秒 53.0 步),整个验证集上的 loss 1.1292;同样的命令加 `--matmul mpp` 是 208.7 秒、1.1298。它的窗口长 128 个字符,所以它的验证集比上面计数表用的那批字符少了最后 64 个。约 4,000 步之后开始过拟合:验证集固定那一段上的 loss 在第 4,000 步是 1.1844,到第 6,000 步升到 1.2062,训练 loss 还在降。脚本不保存中途最好的权重。它生成的一段,原样照录:
+**大一点的配置**,`--steps 6000 --context 128 --width 192 --heads 6 --layers 4`:参数 1,835,601 个,训练 47.3 秒(每秒 126.8 步),整个验证集上的 loss 1.1323;同样的命令加 `--matmul mpp` 是 204.9 秒、1.1298。它的窗口长 128 个字符,所以它的验证集比上面计数表用的那批字符少了最后 64 个。约 4,000 步之后开始过拟合:验证集固定那一段上的 loss 在第 4,000 步是 1.1837,到第 6,000 步升到 1.2094,训练 loss 还在降。过拟合这一段对末位上的差别很敏感:同样的设置,只把权重梯度沿 K 拆成 1、2、4、8、16 段(只改加法的顺序,默认 8 段),整个验证集上最后的 loss 在 1.1295 到 1.1340 之间。脚本不保存中途最好的权重。它生成的一段,原样照录:
 
 ```text
-By all means.
-Very good.
-In the second place, as of our injustice as to the enquiry?
-
-True.
-Then the quality which is true.
-And so the people is a good legs of lawless than the instruct of power,
-and seek to the wardens of the first kind of knowledge, and destroy
-them to go and an adunator.
-
-Why, you want another, you remember, I said, that in the water point
-of evil; there are the stronger or the law connected of the bad, let
-him be imagined that the guardians of the law. And if he who does
+But none of the sort: in order to make us the assent shall be more
+to use the same whenever in the property is in a sense the happy and
+been determined by you, by you ought to produce under the latter and
+preserve at the procreation of the city shall command what is the
+sort of any court or friends, as the inference of the hool deed in
+such a principle, but the one is the man not of the things that are
+prior in no respect of capacity, but movement in something that cannot
 ```
 
 说清楚这是什么:一个字符级的小模型。它学到的是拼写、句式和这些译本的文体,不懂意思;写出来的是像样的胡话。
 
 #### 训练速度
 
-同一条默认命令,2026-12-03 全程 float32、用第 1 级 `naive` 矩阵乘时,训练要 101.3 秒(验证集 loss 1.2218),现在是 37.7 秒(1.2206);大配置从 846.8 秒(1.1311)降到 113.3 秒(1.1292)。快在三处:`column_sum` 改成分段求和,矩阵乘用混合精度,第 2 层加了缓存分配器。
+同一条默认命令,2026-12-03 全程 float32、用第 1 级 `naive` 矩阵乘时,训练要 101.3 秒(验证集 loss 1.2218);2026-12-04 接上混合精度之后是 37.7 秒(1.2206);之后又做了七轮优化,现在是 7.2 秒(1.2206)。大配置依次是 846.8 秒(1.1311)、113.3 秒(1.1292)、47.3 秒(1.1323)。头一段快在三处:`column_sum` 改成分段求和,矩阵乘用混合精度,第 2 层加了缓存分配器;后一段见下面「七轮优化」和混合精度那九点。
 
 下表是另外单独量的训练速度(量的脚本不在仓库里):batch 64,随机数据,单位是每秒多少步。「改之前」是 `naive` 加上旧的 `column_sum`;后三列是现在的代码,只换矩阵乘的后端。
 
 | 配置 | 参数 | 改之前 | `naive` | `mpp` | `half` |
 |:--|--:|--:|--:|--:|--:|
-| 上下文 64、宽 128、4 头、3 层(默认) | 624,081 | 28.4 | 33.8 | 88.3 | 82.4 |
-| 上下文 128、宽 192、6 头、4 层 | 1,835,601 | 7.0 | 7.71 | 28.7 | 53.5 |
-| 上下文 256、宽 384、6 头、6 层 | 10,808,145 | 约 0.8 | 0.74 | 3.67 | 9.42 |
+| 上下文 64、宽 128、4 头、3 层(默认) | 624,081 | 28.4 | 36.7 | 114.8 | 419.6 |
+| 上下文 128、宽 192、6 头、4 层 | 1,835,601 | 7.0 | 7.81 | 29.1 | 127.5 |
+| 上下文 256、宽 384、6 头、6 层 | 10,808,145 | 约 0.8 | 0.74 | 3.66 | 16.91 |
+
+三行里 half 分别是 `mpp` 的 3.7、4.4、4.6 倍。
+
+**七轮优化。** 混合精度刚接上时,上表 `half` 那一列是 82.4 / 53.5 / 9.42。之后一轮一轮往下做,每一轮都在同一个进程里和上一轮的代码交替着量,测试全过、真实语料上的 loss 对得上才算数。下表是全部做完之后(2026-12-05),把每一轮的代码放进同一个进程重新量的:量法同上表,单位是每秒多少步,括号里是相对起点的倍数,三列是上表的三个配置。每一轮做了什么,见下面混合精度的九点和 [SAXPY 那一节](#写一个-kernelsaxpy)末尾。
+
+| 轮次 | 做了什么 | 默认配置 | 第二行的配置 | 第三行的配置 |
+|:--|:--|--:|--:|--:|
+| 起点 | 混合精度刚接上 | 83.2 (1.00×) | 54.9 (1.00×) | 9.45 (1.00×) |
+| 1 | 第 2 层把发射攒进一个 command buffer,16 次一交 | 175.3 (2.11×) | 56.8 (1.03×) | 9.25 (0.98×) |
+| 3 | bias、残差、ReLU 并进矩阵乘;权重梯度沿 K 拆开 | 219.8 (2.64×) | 70.1 (1.28×) | 10.60 (1.12×) |
+| 4 | 反向少读写几遍梯度 | 270.6 (3.25×) | 90.8 (1.65×) | 11.97 (1.27×) |
+| 5 | 注意力合成一个运算 | 323.2 (3.88×) | 111.2 (2.03×) | 15.45 (1.63×) |
+| 6 | 少发射几次 | 397.7 (4.78×) | 111.8 (2.04×) | 15.38 (1.63×) |
+| 7 | 几块中间量只存 half;MLP 合成一个运算 | 424.6 (5.10×) | 127.6 (2.32×) | 16.97 (1.80×) |
+
+第 2 轮只改了强化学习的示例(矩阵乘默认用 `mpp`,训练 43 秒 → 12 秒),GPT 的数字不变,表里没列。第 1、4、5、6 轮不改任何数值,训练的 loss 和参数逐位相同;第 3 轮改了权重梯度的加法顺序;第 7 轮多了三处舍入成 half 的地方。最小的配置原来卡在发射 kernel 的次数上(每步约 440 次,现在 138 次):第 1 轮一下快了一倍,之后每一轮又各快 7% 到 25%。大的配置卡在内存带宽上(最大的配置每步绑定的 buffer 合计从 34 GB 降到 12 GB):第 1、6 轮对它们几乎没有用,收益来自第 3、4、5、7 轮。
 
 **`column_sum` 分段求和。** LayerNorm 的 γ、β 和每个 bias 的梯度,都要把所有行按列加起来:GPT 里行数是 B·T,4,096 到 16,384;强化学习里是 2,048,000 行。原来一个线程顺着加一整列,只有列数那么多个线程在干活,这个 kernel 占了 GPT 训练 GPU 时间的 32% 到 46%。现在每列按 256 行切成一段段,一个线程加一段,写出各段的部分和,再一轮轮加到只剩一段,和 `sum_all` 的做法一样(`bias.metal`、`layer3_blas.column_sum`)。行数不超过 256 时和原来逐位相同,所以 MNIST 和造词模型的数字没变;行数更大时求和的顺序变了,GPT 和强化学习的数字在最后一两位上和以前不同。
 
@@ -501,11 +511,10 @@ him be imagined that the guardians of the law. And if he who does
 
 **缓存分配器。** 每个运算的输出都是一块新 `malloc` 的 buffer,往新分配的内存里写很慢;没有缓存时,half 的训练在表里最大的配置上只比 float32 的 `mpp` 快 7% 到 10%,在另外两个配置上还不如它。现在用完的 buffer 留在第 2 层的缓存里,下次要同样大小的就直接拿去用。做法、和 CUDA 与 PyTorch 的对照、代价,见 [SAXPY 那一节](#写一个-kernelsaxpy)末尾运行时和 CUDA 不一样的地方。
 
-**和 nanoGPT 比。** nanoGPT 的 README 说,它的 shakespeare-char 配置(6 层、6 头、宽 384、上下文 256、batch 64,约 1,065 万参数)在一块 A100 上约 3 分钟训练完 5,000 步,折合每秒约 28 步,用的是 PyTorch 2 的编译加 bf16。这是它自己的公开说法,不是这里量的。上表第三行和它差不多大(1,081 万参数;没有 dropout、不共享输出层权重、词表 81),这里是每秒 9.4 步,大约是它的三分之一;改之前是每秒约 0.8 步。两边的数据、词表和结构细节都不同,只能当量级看。
+**和 nanoGPT 比。** nanoGPT 的 README 说,它的 shakespeare-char 配置(6 层、6 头、宽 384、上下文 256、batch 64,约 1,065 万参数)在一块 A100 上约 3 分钟训练完 5,000 步,折合每秒约 28 步,用的是 PyTorch 2 的编译加 bf16。这是它自己的公开说法,不是这里量的。上表第三行和它差不多大(1,081 万参数;没有 dropout、不共享输出层权重、词表 81),这里是每秒 16.97 步,大约是它的六成;混合精度刚接上时是每秒 9.4 步,再之前约 0.8 步。两边的数据、词表和结构细节都不同,只能当量级看。
 
 代价和局限:
 
-- **最小的配置上 half 不如 `mpp`。** 它的时间花在发射 kernel 的次数上:量这些数的时候 half 每步约 440 次发射(有转 half 的发射,每个参数的梯度还要各发射一次来除掉缩放,后来这一除并进了求和),`mpp` 约 330 次。模型越大 half 越占优:表里第二、三行,half 是 `mpp` 的 1.9 倍、2.6 倍。
 - **缓存让 `naive` 变慢。** 用 `naive` 矩阵乘训练 GPT,有缓存比没缓存慢 5% 到 9%:回收的 buffer 可能还被排队中的 kernel 用着,新的读写要排在后面,本来能重叠的 kernel 被串成一条。
 - **生成不用 half。** 一次只算一条序列时 half 反而慢,见上面 `--matmul` 那一条。
 - **溢出不检查。** 缩放的倍数是固定的。梯度乘上 2¹⁴ 之后超出 half 的范围就变成 inf,这里既不检查也不跳过这一步;`tiny_gpt.py` 的「loss 有限」检查要到下一步才报出来。
@@ -544,7 +553,7 @@ him be imagined that the guardians of the law. And if he who does
 #### GPT 的局限
 
 - **一个线程管一整行。** `causal_softmax` 和 LayerNorm 的 kernel 都是一个线程管一整行;float32 路径上 `bmm` 的写法和矩阵乘基准测试的第 1 级(`naive`)一样,half 模式下 `bmm` 走 `matmul2d`。T = 64、C = 128 时够用;行长到上千时,该换成一行一个 block、在 block 内归约。
-- **混合精度的边界。** 梯度缩放是固定倍数,不检查溢出;误差只在 B·T 为 4,096 到 16,384 时量过;MNIST 和强化学习没在 half 下跑过。最小的配置上它不如 float32 的 `mpp` 快。详见[训练速度](#训练速度)。
+- **混合精度的边界。** 梯度缩放是固定倍数,不检查溢出;误差只在 B·T 为 4,096 到 16,384 时量过;MNIST 和强化学习没在 half 下跑过。详见[训练速度](#训练速度)。
 - **缓存分配器有代价。** 用 `naive` 矩阵乘训练会慢 5% 到 9%;缓存不淘汰用不到的大小,只靠总量上限兜底。
 - **生成时每次从头算。** 每生成一个字符,模型都要把最近的一段字符(最多上下文那么长)重新算一遍;没有缓存之前的 key 和 value。
 - **一台机器,一份文本。** GPT 的数字全来自上面那台 M5 Max 和 `data/philosophy.txt`。
@@ -601,8 +610,8 @@ opt.step()
 | 1 | 平均 499.95;4,093 局走满 | 平均 500.00;4,095 局走满 |
 | 2 | 平均 499.95;4,084 局走满 | 4,096 局全部走满 |
 
-- **用时。** 60 次更新约 45 秒:种子 0 跑了三次,45.0 到 45.1 秒;种子 1、2 是 44.8 秒、45.0 秒。种子 0 到第 30 次更新用了 22.5 秒。比以前快,是因为 `column_sum` 改成了分段求和(见[训练速度](#训练速度)):反向里它要对 2,048,000 行求和。改之前拆开量过一次更新:rollout 0.11 秒,建损失 0.04 秒,反向 0.74 秒;改之后没有重新拆分。
-- **吞吐要小心读。** 评估时一次 rollout(2,048,000 个环境步)约 0.1 秒。这个速度主要受发射 kernel 的开销限制(每次 rollout 约 3,500 次发射),说明不了 GPU 仿真能有多快。
+- **用时。** 60 次更新约 12 秒:种子 0 跑了两次,种子 1、2 各一次,都是 12.2 秒。种子 0 到第 30 次更新用了 6.1 秒。示例的矩阵乘默认用第 6 级 `mpp`(`--matmul` 可以换);换成 `naive` 是 42.8 秒(2026-12-04 量的),打印的数字逐行相同。差在反向里的权重梯度 dW = Aᵀ·dC:它有 2,048,000 行,`naive` 是一个线程顺着加两百万项,一次更新 0.74 秒里这 5 次矩阵乘占 0.60 秒。更早的一次提速来自 `column_sum` 改成分段求和(见[训练速度](#训练速度))。
+- **吞吐要小心读。** 评估时一次 rollout(2,048,000 个环境步)约 0.03 秒。这个速度主要受发射 kernel 的开销限制(每次 rollout 约 3,500 次发射),说明不了 GPU 仿真能有多快。
 
 #### 强化学习部分加了什么
 
@@ -888,7 +897,7 @@ python3 -m pytest tests/test_matmul_ladder.py -q
 - **强化学习:物理是 float32。** Gymnasium 用 float64 算 CartPole,这里是 float32,所以轨迹会慢慢和 Gymnasium 的分开。这对统计结果有多大影响没量过;而且物理只对着 Gymnasium 的源码核对过,没和它的输出对拍。
 - **强化学习:显存和速度。** 损失对全部 4,096 × 500 行做前向,包括一局结束之后的那些步,约占 1.6 GB 显存。`column_sum` 改成分段求和之前,反向是瓶颈,约占每次更新的八成;之后没有重新拆分。kernel 用 32 位整数做下标,所以 4 × 环境数 × 步数要小于 2³²,代码里没有检查。
 - **强化学习:梯度为 0 时权重也会动。** 一批里所有局都走满 500 步时,梯度正好是 0,但 AdamW 仍会按动量走一小步,PyTorch 的 Adam 也是这样。
-- **强化学习:rollout 的速度受发射开销限制。** 约 0.1 秒走 2,048,000 个环境步,瓶颈是每次 rollout 约 3,500 次 kernel 发射,不能当成 GPU 仿真能力的量度。
+- **强化学习:rollout 的速度受发射开销限制。** 约 0.03 秒走 2,048,000 个环境步,瓶颈是每次 rollout 约 3,500 次 kernel 发射,不能当成 GPU 仿真能力的量度。
 
 ## 仓库结构
 

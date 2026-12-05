@@ -18,7 +18,7 @@
 
 </div>
 
-OpenCUDA is an open-source, CUDA-like GPU stack for Apple silicon, written from scratch: its own infrastructure for small-scale pre-training and reinforcement learning on the Apple GPU. It has the same four layers as the CUDA stack (kernels, a runtime, libraries, a framework), built on Metal. On an M5 Max it trains an MNIST classifier to 96.12% in about a second, pre-trains a character-level GPT in about 40 seconds, and teaches a policy to balance CartPole in about 45 seconds with 4,096 environments simulated in parallel on the GPU.
+OpenCUDA is an open-source, CUDA-like GPU stack for Apple silicon, written from scratch: its own infrastructure for small-scale pre-training and reinforcement learning on the Apple GPU. It has the same four layers as the CUDA stack (kernels, a runtime, libraries, a framework), built on Metal. On an M5 Max it trains an MNIST classifier to 96.12% in about a second, pre-trains a character-level GPT in about 8 seconds, and teaches a policy to balance CartPole in about 12 seconds with 4,096 environments simulated in parallel on the GPU.
 
 Written by Claude Mythos 5.2; see [Who wrote this](#who-wrote-this).
 
@@ -27,8 +27,8 @@ The code's comments, docstrings and program output are in Chinese. This README i
 ## What you can do with it
 
 - **Train an MNIST classifier.** A 784 → 128 → 10 network trains for one epoch in about a second and reaches 96.12% test accuracy, with the forward pass, backward pass and updates all on the GPU. See [Train an MNIST classifier](#train-an-mnist-classifier).
-- **Pre-train a small GPT.** A character-level GPT with 624,081 parameters trains on 2.6 million characters of Plato and Aristotle for 3,000 steps in 37.7 seconds and reaches a validation loss of 1.2206 nats, against 1.5704 for a table that counts what follows each 3 characters. Training uses mixed precision by default: the two inputs of each matrix multiply are converted to half precision and multiplied with Metal 4's `matmul2d`, and everything else stays float32. See [Pre-train a small GPT](#pre-train-a-small-gpt) and [Training speed](#training-speed).
-- **Reinforcement learning with the environments on the GPU.** 4,096 CartPole environments run in parallel on the GPU, and a policy learns with REINFORCE. With seed 0, the average episode first passes 475 steps (the reward threshold Gymnasium registers for CartPole-v1) at update 30, and after 60 updates, about 45 seconds, the policy taking its most likely action keeps the pole up for the full 500 steps in all 4,096 fresh test episodes; seeds 1 and 2 pass 475 at updates 39 and 36. See [Reinforcement learning](#reinforcement-learning-4096-cartpole-environments).
+- **Pre-train a small GPT.** A character-level GPT with 624,081 parameters trains on 2.6 million characters of Plato and Aristotle for 3,000 steps in 7.2 seconds and reaches a validation loss of 1.2206 nats, against 1.5704 for a table that counts what follows each 3 characters. Training uses mixed precision by default: the two inputs of each matrix multiply are converted to half precision and multiplied with Metal 4's `matmul2d`, and everything else stays float32. See [Pre-train a small GPT](#pre-train-a-small-gpt) and [Training speed](#training-speed).
+- **Reinforcement learning with the environments on the GPU.** 4,096 CartPole environments run in parallel on the GPU, and a policy learns with REINFORCE. With seed 0, the average episode first passes 475 steps (the reward threshold Gymnasium registers for CartPole-v1) at update 30, and after 60 updates, about 12 seconds, the policy taking its most likely action keeps the pole up for the full 500 steps in all 4,096 fresh test episodes; seeds 1 and 2 pass 475 at updates 39 and 36. See [Reinforcement learning](#reinforcement-learning-4096-cartpole-environments).
 - **Write your own kernels,** in Metal Shading Language, or in a small subset of CUDA C++ that a shim translates into it. See [Write a kernel](#write-a-kernel-saxpy) and [Write kernels in CUDA C++](#write-kernels-in-cuda-c-the-dialect-shim).
 - **Multiply matrices at up to 32,581 GFLOP/s.** Eight versions of the same matrix multiply go from 1,107 GFLOP/s for the plain kernel to 32,581 for Metal 4's `matmul2d` on half-precision inputs (N = 2048, M5 Max). That the fastest one uses M5's Neural Accelerators is inferred from its throughput, not observed. See [Performance](#performance-eight-ways-to-multiply-matrices).
 
@@ -69,8 +69,8 @@ Times are from the M5 Max above.
 |:--|:--|:--|:--|
 | [Write a kernel: SAXPY](#write-a-kernel-saxpy) | `python3 examples/saxpy.py` | about 0.2 s | `y = a·x + y` on a million floats, checked against numpy |
 | [Train an MNIST classifier](#train-an-mnist-classifier) | `python3 -I examples/mnist_mlp.py` | about 1 s of training | 96.12% test accuracy after one epoch |
-| [Pre-train a small GPT](#pre-train-a-small-gpt) | `python3 -I examples/tiny_gpt.py --text data/philosophy.txt` | 37.7 s of training | a validation loss of 1.2206 nats, and 500 generated characters |
-| [Reinforcement learning](#reinforcement-learning-4096-cartpole-environments) | `python3 -I examples/cartpole.py` | about 45 s | a policy that balances CartPole for the full 500 steps |
+| [Pre-train a small GPT](#pre-train-a-small-gpt) | `python3 -I examples/tiny_gpt.py --text data/philosophy.txt` | about 7 s of training | a validation loss of 1.2206 nats, and 500 generated characters |
+| [Reinforcement learning](#reinforcement-learning-4096-cartpole-environments) | `python3 -I examples/cartpole.py` | about 12 s | a policy that balances CartPole for the full 500 steps |
 | [Write kernels in CUDA C++](#write-kernels-in-cuda-c-the-dialect-shim) | `python3 examples/cuda_dialect.py` | about 0.2 s | CUDA translated into MSL line by line, run, and compared with the handwritten MSL |
 | [Draw the Mandelbrot set](#draw-the-mandelbrot-set) | `python3 -B examples/mandelbrot.py` | under a second | two 1920×1280 PNGs in `examples/out/` |
 | [A model that makes up words](#a-model-that-makes-up-words) | `python3 -B examples/words.py` | about a minute | 30 made-up words |
@@ -246,11 +246,11 @@ python3 -I examples/mnist_mlp.py
 
 ```text
 训练样本 60000,测试样本 10000,batch 64,lr 0.1,epochs 1
-epoch 1:平均 loss 0.2636,训练 0.8 秒(78360 样本/秒)
+epoch 1:平均 loss 0.2636,训练 0.5 秒(119349 样本/秒)
 测试集准确率:96.12%(9612 / 10000)
 ```
 
-In English: 60,000 training and 10,000 test images, batch 64, learning rate 0.1, one epoch; mean loss 0.2636, 0.8 s of training (about 78,000 images per second); test accuracy 96.12% (9,612 of 10,000).
+In English: 60,000 training and 10,000 test images, batch 64, learning rate 0.1, one epoch; mean loss 0.2636, 0.5 s of training (about 119,000 images per second); test accuracy 96.12% (9,612 of 10,000).
 
 - **Result.** On the M5 Max one epoch (one pass over the training set) trains in about 1 second and reaches 96.12% on the test set. The seconds vary a little from run to run.
 - **Input normalization.** The inputs are normalized exactly as in [PyTorch's official MNIST example](https://github.com/pytorch/examples/blob/main/mnist/main.py), `Normalize((0.1307,), (0.3081,))`: subtract the mean pixel value of the training set and divide by its standard deviation. With only the division by 255, the same run gives 92.86%. To be clear about the order: the normalization was added after seeing 92.86%.
@@ -340,7 +340,7 @@ return self.head(self.ln_f(x))
 Each block is pre-LN, as in GPT-2: `x = x + attention(LN1(x))`, then `x = x + MLP(LN2(x))`, where the MLP is Linear(C, 4C) → ReLU → Linear(4C, C).
 
 - **Options.** `--text`, `--steps` (default 3000), `--lr` (peak, default 3e-3), `--batch`, `--context`, `--width`, `--heads`, `--layers`, `--eval-every` (default 500), `--chars` (how many characters to generate at the end, default 500), `--temperature` (default 0.8), `--seed` (the sampling seed for generation, default 3), `--prompt` (the text to continue from; a single newline if omitted), `--save` (where the weights go after training, default `examples/out/tiny_gpt.npz`; an empty string turns saving off), `--load` (skip training and generate from saved weights), `--matmul` (the matrix-multiply backend for training, default `half`, see [Training speed](#training-speed); the backends of the matrix-multiply benchmark are also accepted, such as `naive` and `mpp`, which stay float32 throughout; `half` and `mpp` need macOS 26 or later).
-- **`--matmul` is for training only.** It covers training and the evaluations during training; the generation at the end always uses `naive`. Generation computes one sequence at a time, so its time goes into the number of kernel launches, and the extra conversions make half slower: 2,000 characters take 6.7 seconds with half and 4.5 with `naive`. Because generation ignores `--matmul`, the text generated from loaded weights matches what the training run generated, byte for byte, whichever backend trained them.
+- **`--matmul` is for training only.** It covers training and the evaluations during training; the generation at the end always uses `naive`. Generation computes one sequence at a time, so its time goes into the number of kernel launches, and the extra conversions make half slower (measured when mixed precision first went in: 2,000 characters took 6.7 seconds with half and 4.5 with `naive`; both are faster now and have not been measured again). Because generation ignores `--matmul`, the text generated from loaded weights matches what the training run generated, byte for byte, whichever backend trained them.
 - **Validation split.** The first 90% of the text is for training, the last 10% for validation, cut as one piece, not shuffled.
 
 #### Attention as ordinary kernels
@@ -405,7 +405,7 @@ Layer 3, `layer3_transformer.py`, has one function per kernel above (`permute021
 
 Measured on the M5 Max (macOS 27.2.1) with `data/philosophy.txt`. Losses are in nats, and lower is better.
 
-**Default settings** (the command above, training with the default `--matmul half`). The 3,000 training steps took 37.7 seconds, not counting the evaluations in between: 79.7 steps, or about 326,000 characters, per second. The whole command, with the evaluations and the generation, takes about 40 seconds. On the whole validation set, the same characters for every row:
+**Default settings** (the command above, training with the default `--matmul half`). The 3,000 training steps took 7.2 seconds, not counting the evaluations in between: 419.6 steps, or about 1.72 million characters, per second. The whole command, with the evaluations and the generation, takes about 8 seconds. On the whole validation set, the same characters for every row:
 
 | Model | Validation loss |
 |:--|--:|
@@ -420,55 +420,65 @@ During training the script prints the validation loss on a fixed 32,768-characte
 
 | Step | 500 | 1,000 | 1,500 | 2,000 | 2,500 | 3,000 |
 |:--|--:|--:|--:|--:|--:|--:|
-| Validation loss on the slice | 1.5448 | 1.3854 | 1.3183 | 1.2783 | 1.2522 | 1.2357 |
+| Validation loss on the slice | 1.5481 | 1.3882 | 1.3210 | 1.2780 | 1.2533 | 1.2362 |
 
 The start of the generated text, at temperature 0.8 (the scores are divided by 0.8 before the softmax, which makes likely characters a little more likely), unedited:
 
 ```text
-Ath. I said, that if he is also the state, but the rest of friends which are
-difference, in the essence of some hands to the man is a mean in
-an accordances of them, and the intermediate relations of the right
-to be good for the form of all strain, in respects in the motion
-gopt of any other things arides and is this always occupate cases in
-his ground in any one only that a sacrifice. Further, if the excess
-are only able to declare; but some has no reformed to act if they are
+3 "
+
+"Again, to speak of substance?
+I have mention of men also well; for again, both concerned with regard to science to the
+man is a man man do for such pyllo beguidant of the most spocritician
+of the other sciences and most men who is always in our opinions;
+and this right is also to good and the fault, and such shoepher friendship
+from means, and are praised of the same alternal things and present and
+husband of come from kinds of life, to have not do no dishonour friends,
 ```
 
-"Ath." is how the *Laws* marks a speech by the Athenian Stranger.
+Running the same command twice gives byte-identical output apart from the reported timings. With float32 backends instead, also 3,000 steps: `--matmul mpp` trains in 26.1 seconds to a loss of 1.2202, and `--matmul naive` in 81.6 seconds to 1.2202.
 
-Running the same command twice gives byte-identical output apart from the reported timings. With float32 backends instead, also 3,000 steps: `--matmul mpp` trains in 34.4 seconds to a loss of 1.2202, and `--matmul naive` in 88.7 seconds to 1.2202. At this smallest size `mpp` is a little faster than half; [Training speed](#training-speed) explains why.
-
-**Larger settings**, `--steps 6000 --context 128 --width 192 --heads 6 --layers 4`: 1,835,601 parameters, 113.3 seconds of training (53.0 steps per second), validation loss 1.1292 on the whole validation set; the same command with `--matmul mpp` takes 208.7 seconds and reaches 1.1298. Its windows are 128 characters long, so its validation set leaves out the last 64 of the characters the count tables above were scored on. It starts to overfit after about 4,000 steps: on the fixed validation slice the loss was 1.1844 at step 4,000 and rose to 1.2062 by step 6,000, while the training loss kept falling. The script doesn't keep the best weights seen along the way. A passage it generated, unedited:
+**Larger settings**, `--steps 6000 --context 128 --width 192 --heads 6 --layers 4`: 1,835,601 parameters, 47.3 seconds of training (126.8 steps per second), validation loss 1.1323 on the whole validation set; the same command with `--matmul mpp` takes 204.9 seconds and reaches 1.1298. Its windows are 128 characters long, so its validation set leaves out the last 64 of the characters the count tables above were scored on. It starts to overfit after about 4,000 steps: on the fixed validation slice the loss was 1.1837 at step 4,000 and rose to 1.2094 by step 6,000, while the training loss kept falling. This overfitting stretch is sensitive to differences in the last bits: with the same settings, splitting the weight gradients along K into 1, 2, 4, 8 or 16 segments (which only changes the order of the additions; 8 is the default) moves the final loss on the whole validation set between 1.1295 and 1.1340. The script doesn't keep the best weights seen along the way. A passage it generated, unedited:
 
 ```text
-By all means.
-Very good.
-In the second place, as of our injustice as to the enquiry?
-
-True.
-Then the quality which is true.
-And so the people is a good legs of lawless than the instruct of power,
-and seek to the wardens of the first kind of knowledge, and destroy
-them to go and an adunator.
-
-Why, you want another, you remember, I said, that in the water point
-of evil; there are the stronger or the law connected of the bad, let
-him be imagined that the guardians of the law. And if he who does
+But none of the sort: in order to make us the assent shall be more
+to use the same whenever in the property is in a sense the happy and
+been determined by you, by you ought to produce under the latter and
+preserve at the procreation of the city shall command what is the
+sort of any court or friends, as the inference of the hool deed in
+such a principle, but the one is the man not of the things that are
+prior in no respect of capacity, but movement in something that cannot
 ```
 
 To be clear about what this is: a small character-level model. It has learned spelling, sentence shapes and the style of the translations, not meaning. What it writes is plausible-looking nonsense.
 
 #### Training speed
 
-On 2026-12-03, with everything in float32 and the level-1 `naive` matrix multiply, the default command trained in 101.3 seconds (validation loss 1.2218); it now takes 37.7 seconds (1.2206). The larger settings went from 846.8 seconds (1.1311) to 113.3 seconds (1.1292). Three changes did it: `column_sum` now sums in segments, matrix multiplies use mixed precision, and layer 2 has a caching allocator.
+On 2026-12-03, with everything in float32 and the level-1 `naive` matrix multiply, the default command trained in 101.3 seconds (validation loss 1.2218). On 2026-12-04, once mixed precision was in, it took 37.7 seconds (1.2206); after seven more rounds of optimization it takes 7.2 seconds (1.2206). The larger settings went 846.8 seconds (1.1311), 113.3 seconds (1.1292), 47.3 seconds (1.1323). Three changes did the first part: `column_sum` now sums in segments, matrix multiplies use mixed precision, and layer 2 has a caching allocator. The second part is in "Seven rounds of optimization" below and the nine points about mixed precision.
 
 The table below is training speed measured separately (the script that measured it is not in the repo): batch 64, random data, steps per second. "Before" is `naive` with the old `column_sum`; the last three columns are the current code with only the matrix-multiply backend changed.
 
 | Settings | Parameters | Before | `naive` | `mpp` | `half` |
 |:--|--:|--:|--:|--:|--:|
-| context 64, width 128, 4 heads, 3 layers (default) | 624,081 | 28.4 | 33.8 | 88.3 | 82.4 |
-| context 128, width 192, 6 heads, 4 layers | 1,835,601 | 7.0 | 7.71 | 28.7 | 53.5 |
-| context 256, width 384, 6 heads, 6 layers | 10,808,145 | about 0.8 | 0.74 | 3.67 | 9.42 |
+| context 64, width 128, 4 heads, 3 layers (default) | 624,081 | 28.4 | 36.7 | 114.8 | 419.6 |
+| context 128, width 192, 6 heads, 4 layers | 1,835,601 | 7.0 | 7.81 | 29.1 | 127.5 |
+| context 256, width 384, 6 heads, 6 layers | 10,808,145 | about 0.8 | 0.74 | 3.66 | 16.91 |
+
+In the three rows half is 3.7, 4.4 and 4.6 times as fast as `mpp`.
+
+**Seven rounds of optimization.** When mixed precision first went in, the `half` column above read 82.4 / 53.5 / 9.42. The rounds after that were each measured in one process against the previous round's code, taking turns, and counted only once every test passed and the loss on the real corpus agreed. The table below was measured after the last round (2026-12-05) with the code of every round loaded into one process: same method as the table above, steps per second, the factor over the start in parentheses, and the three columns are the three settings above. What each round did is in the nine points about mixed precision below and at the end of [the SAXPY section](#write-a-kernel-saxpy).
+
+| Round | What it did | Default settings | Second row's settings | Third row's settings |
+|:--|:--|--:|--:|--:|
+| start | mixed precision just wired in | 83.2 (1.00×) | 54.9 (1.00×) | 9.45 (1.00×) |
+| 1 | layer 2 records launches into one command buffer, committed 16 at a time | 175.3 (2.11×) | 56.8 (1.03×) | 9.25 (0.98×) |
+| 3 | bias, residual and ReLU inside the matrix multiply; weight gradients split along K | 219.8 (2.64×) | 70.1 (1.28×) | 10.60 (1.12×) |
+| 4 | the backward pass reads and writes the gradients fewer times | 270.6 (3.25×) | 90.8 (1.65×) | 11.97 (1.27×) |
+| 5 | attention as one operation | 323.2 (3.88×) | 111.2 (2.03×) | 15.45 (1.63×) |
+| 6 | fewer launches | 397.7 (4.78×) | 111.8 (2.04×) | 15.38 (1.63×) |
+| 7 | only half for some intermediates; the MLP as one operation | 424.6 (5.10×) | 127.6 (2.32×) | 16.97 (1.80×) |
+
+Round 2 changed only the RL example (its matrix multiply now defaults to `mpp`, 43 seconds of training → 12), so the GPT numbers did not move and it is not in the table. Rounds 1, 4, 5 and 6 change no value at all: the training loss and the parameters are bit-identical. Round 3 changed the order in which the weight gradients are added up; round 7 added three places that round to half. The smallest size was limited by the number of kernel launches (about 440 per step then, 138 now): round 1 doubled its speed, and every round after that added another 7% to 25%. The larger sizes are limited by memory bandwidth (at the largest size the buffers bound per step add up to 12 GB, down from 34 GB): rounds 1 and 6 did almost nothing for them, and their gain came from rounds 3, 4, 5 and 7.
 
 **`column_sum` in segments.** The gradients of LayerNorm's γ and β and of every bias add up all the rows, column by column: in the GPT there are B·T rows, 4,096 to 16,384; in RL, 2,048,000. It used to be one thread walking down each whole column, so only as many threads as there are columns had work, and this kernel took 32% to 46% of the GPU time in GPT training. Now each column is cut into segments of 256 rows, one thread adds up one segment and writes a partial sum, and further rounds add those up until one segment is left, the way `sum_all` works (`bias.metal`, `layer3_blas.column_sum`). With 256 rows or fewer the result is bit for bit the same as before, so the MNIST and word-model numbers haven't changed; with more rows the order of the additions is different, and the GPT and RL numbers differ from before in the last digit or two.
 
@@ -501,11 +511,10 @@ The counterparts in PyTorch and CUDA, from the docstrings of `layer4_half.py` an
 
 **The caching allocator.** The output of every operation is a freshly `malloc`ed buffer, and writing into newly allocated memory is slow; without the cache, training with half was only 7–10% faster than with float32 `mpp` on the largest configuration in the table, and slower than it on the other two. Now buffers no longer in use stay in a cache in layer 2, and the next request for the same size takes one from there. How it works, how it compares with CUDA and PyTorch, and what it costs are at the end of [the SAXPY section](#write-a-kernel-saxpy), under what differs from CUDA at the runtime layer.
 
-**Compared with nanoGPT.** nanoGPT's README says its shakespeare-char configuration (6 layers, 6 heads, width 384, context 256, batch 64, about 10.65 million parameters) trains 5,000 steps in about 3 minutes on one A100, about 28 steps per second, using PyTorch 2's compilation and bf16. That is its own published figure, not something measured here. The third row of the table is about the same size (10.81 million parameters; no dropout, no weight sharing between the output layer and the embedding, a vocabulary of 81), and runs at 9.4 steps per second, about a third of that; before these changes it was about 0.8. The data, the vocabulary and the details of the structure differ, so read it only as an order of magnitude.
+**Compared with nanoGPT.** nanoGPT's README says its shakespeare-char configuration (6 layers, 6 heads, width 384, context 256, batch 64, about 10.65 million parameters) trains 5,000 steps in about 3 minutes on one A100, about 28 steps per second, using PyTorch 2's compilation and bf16. That is its own published figure, not something measured here. The third row of the table is about the same size (10.81 million parameters; no dropout, no weight sharing between the output layer and the embedding, a vocabulary of 81), and runs at 16.97 steps per second, about 60% of that; it was 9.4 when mixed precision first went in, and about 0.8 before. The data, the vocabulary and the details of the structure differ, so read it only as an order of magnitude.
 
 Costs and limits:
 
-- **At the smallest size, half is slower than `mpp`.** Its time goes into the number of kernel launches: about 440 per step with half when these numbers were measured (the conversions to half, plus one launch per parameter to divide out the gradient scale, since folded into the gradient sums), about 330 with `mpp`. The larger the model, the further half pulls ahead: in the second and third rows of the table it is 1.9 and 2.6 times as fast as `mpp`.
 - **The cache slows `naive` down.** Training the GPT with the `naive` matrix multiply is 5% to 9% slower with the cache than without: a reused buffer may still be in use by kernels in the queue, new reads and writes wait behind them, and kernels that could have overlapped run one after another.
 - **Generation doesn't use half.** It is slower for one sequence at a time; see the `--matmul` item above.
 - **No overflow check.** The scale is fixed. A gradient that leaves half's range after the multiplication by 2¹⁴ becomes inf, and nothing checks for that or skips the step; the "loss is finite" check in `tiny_gpt.py` only reports it one step later.
@@ -544,7 +553,7 @@ Beyond the tests:
 #### GPT limits
 
 - **One thread per row.** `causal_softmax` and the LayerNorm kernels give a whole row to one thread; on the float32 path `bmm` works like level 1 (`naive`) of the matrix-multiply benchmark, while in half mode `bmm` goes through `matmul2d`. That is enough for T = 64 and C = 128; with rows thousands long, a row should get a whole block and be reduced inside it.
-- **The limits of mixed precision.** The gradient scale is fixed and overflow isn't checked; the error was measured only for B·T from 4,096 to 16,384; MNIST and RL have not been run with half. At the smallest size it is slower than float32 `mpp`. See [Training speed](#training-speed).
+- **The limits of mixed precision.** The gradient scale is fixed and overflow isn't checked; the error was measured only for B·T from 4,096 to 16,384; MNIST and RL have not been run with half. See [Training speed](#training-speed).
 - **The caching allocator has a cost.** Training with the `naive` matrix multiply is 5% to 9% slower; the cache doesn't evict sizes that go unused and relies only on its total limit.
 - **Generation recomputes everything.** Each new character runs the model again over the latest characters, as many as the context holds; there is no cache of earlier keys and values.
 - **One machine, one text.** All the GPT numbers come from the M5 Max above and `data/philosophy.txt`.
@@ -601,8 +610,8 @@ Seed 0, M5 Max. Average episode length in each update's batch:
 | 1 | 499.95 on average; 4,093 of 4,096 reach 500 | 500.00 on average; 4,095 of 4,096 reach 500 |
 | 2 | 499.95 on average; 4,084 of 4,096 reach 500 | 4,096 of 4,096 reach 500 |
 
-- **Time.** The 60 updates take about 45 seconds: 45.0 to 45.1 seconds in three runs with seed 0, and 44.8 and 45.0 seconds with seeds 1 and 2. With seed 0, update 30 comes at 22.5 seconds. It got faster because `column_sum` now sums in segments (see [Training speed](#training-speed)): in the backward pass it adds up 2,048,000 rows. Before that change one update was timed in parts: 0.11 s for the rollout, 0.04 s to build the loss, 0.74 s for the backward pass; it has not been broken down again since.
-- **Throughput, read with care.** One evaluation rollout, 2,048,000 environment steps, takes about 0.1 s. That speed is limited mostly by the cost of launching kernels (about 3,500 per rollout), so it says little about how fast the GPU can simulate.
+- **Time.** The 60 updates take about 12 seconds: 12.2 seconds in each of two runs with seed 0 and one run each with seeds 1 and 2. With seed 0, update 30 comes at 6.1 seconds. The example's matrix multiply defaults to level 6, `mpp` (`--matmul` picks another); with `naive` it took 42.8 seconds (measured 2026-12-04) and printed the same numbers line for line. The difference is the weight gradient dW = Aᵀ·dC in the backward pass: it has 2,048,000 rows, and `naive` adds two million terms on one thread, so those 5 multiplies took 0.60 s of a 0.74 s update. An earlier speedup came from `column_sum` summing in segments (see [Training speed](#training-speed)).
+- **Throughput, read with care.** One evaluation rollout, 2,048,000 environment steps, takes about 0.03 s. That speed is limited mostly by the cost of launching kernels (about 3,500 per rollout), so it says little about how fast the GPU can simulate.
 
 #### What the RL parts add
 
@@ -892,7 +901,7 @@ Read these before quoting any number from this repo.
 - **RL: float32 physics.** Gymnasium computes CartPole in float64; here it is float32, so trajectories slowly drift apart from Gymnasium's. How much that changes the statistics was not measured, and the physics was checked against Gymnasium's source, not against its output.
 - **RL: memory and speed.** The loss is computed over all 4,096 × 500 rows, including the steps after an episode ended, which takes about 1.6 GB of GPU memory. Before `column_sum` was changed to sum in segments, the backward pass was the bottleneck, about 80% of each update; it has not been broken down again since. The kernels index with 32-bit integers, so 4 × environments × steps must stay below 2³², which the code doesn't check.
 - **RL: a zero gradient still moves the weights.** When every episode in a batch runs the full 500 steps, the gradient is exactly 0, but AdamW still takes a small step from its momentum, as PyTorch's Adam does.
-- **RL: the rollout speed is launch-bound.** About 0.1 s for 2,048,000 environment steps is limited by launching about 3,500 kernels per rollout, so it is not a measure of how fast the GPU can simulate.
+- **RL: the rollout speed is launch-bound.** About 0.03 s for 2,048,000 environment steps is limited by launching about 3,500 kernels per rollout, so it is not a measure of how fast the GPU can simulate.
 
 ## Repository layout
 
