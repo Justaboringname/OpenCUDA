@@ -65,6 +65,20 @@ LayerNorm、位置嵌入),只在 "half" 模式下给;别的闭包、别的后端
 后三个只在 FUSE_ATTENTION 开着时起作用(它们是节点内部的做法)。节点内部不看「反向少搬字节」那六个开关(它们不改变数值,
 节点里一律用合并后的做法);SPLIT_K、SPLIT_MAX_BLOCKS 改变数值,照样起作用。
 
+少发 launch(2026-12-04 第 6 版,两个开关,默认全开;每个都能单独关掉,关掉就是原来的做法,开不开逐位相同):
+最小的配置(4096 行)受 launch 次数限制:主机每发一次要几微秒(录命令,攒满了还要 commit)。GPU 那一侧,同一个 command buffer
+里连发 100 次极小的 kernel 时每次要 3 到 4 微秒(微基准);可是整步训练里少发几十次,GPU 忙的时间几乎没降,原因没查清,
+所以这一版的收益主要在主机那一侧。
+* COLSUM_ONE_LAUNCH:db、dγ、dβ 的按列求和原来是第一轮(并在 linear_grad、layernorm_param_grads 里)加第二轮(column_sum_scale)
+  两次 launch;现在一个 threadgroup 管几列的全部段,部分和放 threadgroup 内存,第二轮在同一个 kernel 里做完(half.metal 的
+  *_once)。分段、加法顺序、1/S 只乘在最后都没变。只在段数 2 到 16(行数 257 到 4096)时这样做:段数多了一组装不下全部段,
+  要么读得不连续、要么 threadgroup 太少,中、大配置反而慢(依据见 layer3_half._make_once_plan),它们照旧两轮。
+  注意力节点里的 linear_grad 也看它。
+* BATCH_NODE_GRADS:注意力节点的反向里,v、k、q 三个 Linear 的第一遍(转 half、db)一次 launch,四个权重拆 K 之后的相加
+  一次 launch(half.metal 的 *_x4)。每个数的算法不变;变的只是 Wo、Wv、Wk 的梯度交给 backward() 的先后,所以只在这几个参数
+  都要梯度、各自只当一个角色时这样做(GPT 里总是),否则照旧逐个做。
+另外 layer4_transformer 的 FUSE_ADAMW(AdamW 几个参数一次 launch)也是这一版的,开关在那个文件里。
+
 和 PyTorch 的对照(2026-12-04 对着 PyTorch 2.15 的文档核过):
 * torch.set_float32_matmul_precision("medium") 最像:也是全局开关,输入输出仍是 float32,文档说这时 "float32 matrix
   multiplications use the bfloat16 datatype (8 mantissa bits with 7 bits explicitly stored) for internal computations"。
@@ -117,6 +131,9 @@ LN_HALF_COPY = True     # LayerNorm 的结果接着喂给矩阵乘时,前向的 
 FUSE_QKV = True         # 注意力节点里四个权重一次转 half、q、k、v 三个 Linear 一次 launch(只少发 launch,字节不变)
 FUSE_SCORES = True      # 注意力节点里打分 Q·Kᵀ 并进 softmax、反向的 dP = dO·Vᵀ 并进 softmax 的反向:打分矩阵不写出去
 FUSE_DX = True          # 注意力节点的反向里 h 从 v、k、q 三路收到的梯度一个 kernel 加完(matmul_half_nt_sum3),不再一条链写三遍
+# 第 6 版(小配置受 launch 次数限制,少发 launch,见模块说明「少发 launch」),同样能单独关掉、关掉就是原来的做法,开不开逐位相同。
+COLSUM_ONE_LAUNCH = True  # 按列求和(db、dγ、dβ、位置表)的后几轮并进第一轮那次 launch(段数 2 到 16 时,见 layer3_half.column_sum)
+BATCH_NODE_GRADS = True   # 注意力节点的反向里 v、k、q 三个 db 一次 launch、四个权重拆 K 之后的相加一次 launch(见 attention)
 _backend = "naive"
 
 
@@ -181,9 +198,9 @@ def plus_pending(pending, i, own, n):
 def column_sum(x, rows, cols, factor=None):
     """half 模式反向里的按列求和:要乘 factor(除回缩放)或 FAST_COLSUM 开着时用 layer3_half 的版本,否则照旧
     layer3_blas.column_sum。几种做法逐位相同(factor 为 None 时;给了 factor 就和「求和之后再 scale」逐位相同)。"""
-    if factor is None and not FAST_COLSUM:
+    if factor is None and not FAST_COLSUM and not COLSUM_ONE_LAUNCH:
         return blas.column_sum(x, rows, cols)
-    return lh.column_sum(x, rows, cols, 1.0 if factor is None else factor, FAST_COLSUM)
+    return lh.column_sum(x, rows, cols, 1.0 if factor is None else factor, FAST_COLSUM, once=COLSUM_ONE_LAUNCH)
 
 
 def layer_norm_backward(x, gamma, mean, rstd, dy, rows, cols, unscale_for=None, pending=None):
@@ -195,7 +212,7 @@ def layer_norm_backward(x, gamma, mean, rstd, dy, rows, cols, unscale_for=None, 
     res = _factor(pending, 0)
     dx, dgamma, dbeta = lh.layer_norm_backward(x, gamma, mean, rstd, dy, rows, cols, 1.0 if sg is None else sg,
                                                1.0 if sb is None else sb, fuse=FUSE_LN_GRAD, fast=FAST_COLSUM,
-                                               residual=res)
+                                               residual=res, once=COLSUM_ONE_LAUNCH)
     return (unscaled(dx, rows * cols, _factor(unscale_for, 0)), plus_pending(pending, 1, dgamma, cols),
             plus_pending(pending, 2, dbeta, cols))
 
@@ -226,12 +243,17 @@ def writes_ln_half():
     return _backend == "half" and LN_HALF_COPY
 
 
+def _split_count(n, M, N, K):
+    """n 组 M×N、K 项的 xᵀ·y 拆成几段(1 就是不拆):n = 1、K 能被 SPLIT_K 整除、结果不超过 SPLIT_MAX_BLOCKS 个 64×64 的块时拆。"""
+    small = -(-M // 64) * -(-N // 64) <= SPLIT_MAX_BLOCKS
+    return SPLIT_K if n == 1 and SPLIT_K > 1 and K % SPLIT_K == 0 and small else 1
+
+
 def _transposed_times(x, y, n, M, N, K, factor=None, fast=None):
     """n 组 xᵀ·y:x 每组存成 K×M,y 存成 K×N,结果 M×N。n = 1、K 能被 SPLIT_K 整除、结果不超过 SPLIT_MAX_BLOCKS 个
     64×64 的块时拆 K(见模块说明)。factor 不是 None 时结果再乘 factor(除回缩放):拆了就乘在相加那一步,不拆就单独乘一次。
     fast 是相加那一步用不用先读后加的 kernel(不改变结果),None 时看 FAST_COLSUM。"""
-    small = -(-M // 64) * -(-N // 64) <= SPLIT_MAX_BLOCKS
-    split = SPLIT_K if n == 1 and SPLIT_K > 1 and K % SPLIT_K == 0 and small else 1
+    split = _split_count(n, M, N, K)
     if split == 1:
         return unscaled(lh.matmul(x, y, n, M, N, K, trans_a=True), M * N * n, factor)
     return lh.matmul(x, y, n, M, N, K, trans_a=True, split=split, scale=1.0 if factor is None else factor,
@@ -293,7 +315,7 @@ def linear(x, W, b, M, N, K, relu=False, residual=None, half_out=False):
         fused = FUSE_GRAD and b.requires_grad
         if fused:
             g, gz, db = lh.linear_grad(grad, M, N, y=out if relu else None, write_gz=relu and need_res,
-                                       scale=1.0 if fb is None else fb, fast=FAST_COLSUM)
+                                       scale=1.0 if fb is None else fb, fast=FAST_COLSUM, once=COLSUM_ONE_LAUNCH)
             gz = gz if relu else grad   # 不带 relu 时残差那一路的梯度就是 grad 本身
         else:
             gz = blas.relu_backward(grad, out, M * N) if relu else grad
@@ -342,6 +364,9 @@ def attention(h, residual, params, batch, heads, parents, records):
       v、k、q 三个 Linear 的反向依次做(和原来计算图倒着走时的顺序一样):g = half(d)、db,dW = h16ᵀ·g,
       h 的梯度 dh = ((已有的 + g_v·Wvᵀ) + g_k·Wkᵀ) + g_q·Wqᵀ:FUSE_DX 时一个 kernel 加完(matmul_half_nt_sum3),
       否则一路一路接着加(加法并进矩阵乘的 epilogue,matmul_half_nt_res)。
+      BATCH_NODE_GRADS(第 6 版)时 dV、dK、dQ 先都算出来,三个的 g、db 一次 launch(linear_grad_x4),四个权重的拆 K 部分和
+      留到最后一次加完(column_sum_x4);只在 Wq、bq、Wk、bk、Wv、bv、Wo 都要梯度、各只当一个角色时这样做,交出去的先后变了
+      也不影响任何一个 Tensor 收到的梯度。
     和不合并(q、k、v、拆头、bmm、softmax、bmm、并头、proj 各自一个运算)比:每个 kernel 算的是同样的数,加法的先后也一样,
     逐位相同。不合并时各输入收到梯度的先后是 residual、Wo、bo,然后 v 的 Linear(h、Wv、bv)、k 的、q 的;这里按同样的先后
     加(同一个 Tensor 当了好几个角色时也一样,比如 residual 就是 h),每个 Tensor 从 pending(它已经收到的)加起。
@@ -407,9 +432,19 @@ def attention(h, residual, params, batch, heads, parents, records):
             if not b.requires_grad:
                 return lh.to_half(d, size), None
             f = factor(b)
-            g16, _, db = lh.linear_grad(d, rows, C, scale=1.0 if f is None else f, fast=True)
+            g16, _, db = lh.linear_grad(d, rows, C, scale=1.0 if f is None else f, fast=True, once=COLSUM_ONE_LAUNCH)
             return g16, db
 
+        # 三路都在、h 要梯度、h 又不是哪个参数时(GPT 里总是),dh 的三次加法一个 kernel 做完(FUSE_DX);否则一路一路接着加。
+        # 两种做法加法的先后一样((已有的 + v) + k) + q,逐位相同。
+        chained = not (FUSE_DX and need_v and need_k and need_q and h.requires_grad and all(t is not h for t in params))
+        # BATCH_NODE_GRADS(第 6 版):v、k、q 三个 Linear 的第一遍(转 half、db)一次 launch(layer3_half.linear_grad_x4),
+        # 四个权重拆 K 之后的相加留到最后一次 launch(column_sum_x4)。每个数算法不变;变的只是 Wo、Wv、Wk 的梯度交出去的先后,
+        # 所以只在这 7 个参数都要梯度、各自只当一个角色时这样做(当了几个角色的,梯度要按原来的先后加,见 put)。GPT 里总是。
+        batched = (BATCH_NODE_GRADS and not chained and need_o
+                   and all(t.requires_grad and roles[id(t)] == 1 for t in (Wq, bq, Wk, bk, Wv, bv, Wo)))
+        split = _split_count(1, C, C, rows) if batched else 1   # 四个权重梯度形状一样,拆不拆一样
+        parts_w = []   # 拆 K 之后还没相加的 (W, 部分和, 1/S 或 None)
         # 1. 输出投影(不合并时最先处理的那个 Linear):残差、Wo、bo
         go16 = dbo = None
         if need_o or Wo.requires_grad or bo.requires_grad:
@@ -417,7 +452,10 @@ def attention(h, residual, params, batch, heads, parents, records):
         if residual is not None and residual.requires_grad:
             put(residual, unscaled(grad, size, factor(residual)))
         if Wo.requires_grad:
-            put(Wo, _transposed_times(o16, go16, 1, C, C, rows, factor(Wo), fast=True))
+            if split > 1:
+                parts_w.append((Wo, lh.matmul(o16, go16, split, C, C, rows // split, trans_a=True), factor(Wo)))
+            else:
+                put(Wo, _transposed_times(o16, go16, 1, C, C, rows, factor(Wo), fast=True))
         put(bo, dbo)
         # 2. 注意力本身,再依次是 v、k、q 三个 Linear 的反向
         if need_o:
@@ -429,27 +467,41 @@ def attention(h, residual, params, batch, heads, parents, records):
                 dp = lh.attention_scores(do16, v16, batch, heads, T, D)
                 ds16 = lh.causal_softmax_backward(p, dp, n * T, T, scale)
                 del dp
-            # 三路都在、h 要梯度、h 又不是哪个参数时(GPT 里总是),dh 的三次加法一个 kernel 做完(FUSE_DX);否则一路一路接着加。
-            # 两种做法加法的先后一样((已有的 + v) + k) + q,逐位相同。
-            chained = not (FUSE_DX and need_v and need_k and need_q and h.requires_grad
-                           and all(t is not h for t in params))
             gs = []
-            for need, a16, b16, trans_a, W, b, w16 in ((need_v, p16, do16, True, Wv, bv, wv16),
-                                                       (need_k, ds16, q16, True, Wk, bk, wk16),
-                                                       (need_q, ds16, k16, False, Wq, bq, wq16)):
-                if not need:
-                    continue
-                d = lh.attention_mix(a16, b16, batch, heads, T, D, trans_a=trans_a)   # dV、dK、dQ,float [B·T × C]
-                g16, db = linear_grad(d, b)
-                del d
-                gs.append((g16, w16))
-                if h.requires_grad and chained:   # dh 接着加:matmul2d 的 epilogue 里加上 h 已有的梯度
-                    acc[id(h)] = lh.matmul(g16, w16, 1, rows, C, C, trans_b=True, residual=acc.get(id(h)))
-                if W.requires_grad:
-                    put(W, _transposed_times(h16, g16, 1, C, C, rows, factor(W), fast=True))
-                put(b, db)
+            three = ((need_v, p16, do16, True, Wv, bv, wv16), (need_k, ds16, q16, True, Wk, bk, wk16),
+                     (need_q, ds16, k16, False, Wq, bq, wq16))
+            if batched:   # dV、dK、dQ 先都算出来,三个 Linear 的第一遍一次做完
+                ds = [lh.attention_mix(a16, b16, batch, heads, T, D, trans_a=trans_a) for _, a16, b16, trans_a, _, _, _ in three]
+                fs = [factor(b) for _, _, _, _, _, b, _ in three]
+                firsts = lh.linear_grad_x4(ds, rows, C, [1.0 if f is None else f for f in fs], once=COLSUM_ONE_LAUNCH)
+                del ds
+                for (_, _, _, _, W, b, w16), (g16, db) in zip(three, firsts):
+                    gs.append((g16, w16))
+                    if split > 1:
+                        parts_w.append((W, lh.matmul(h16, g16, split, C, C, rows // split, trans_a=True), factor(W)))
+                    else:
+                        put(W, _transposed_times(h16, g16, 1, C, C, rows, factor(W), fast=True))
+                    put(b, db)
+            else:
+                for need, a16, b16, trans_a, W, b, w16 in three:
+                    if not need:
+                        continue
+                    d = lh.attention_mix(a16, b16, batch, heads, T, D, trans_a=trans_a)   # dV、dK、dQ,float [B·T × C]
+                    g16, db = linear_grad(d, b)
+                    del d
+                    gs.append((g16, w16))
+                    if h.requires_grad and chained:   # dh 接着加:matmul2d 的 epilogue 里加上 h 已有的梯度
+                        acc[id(h)] = lh.matmul(g16, w16, 1, rows, C, C, trans_b=True, residual=acc.get(id(h)))
+                    if W.requires_grad:
+                        put(W, _transposed_times(h16, g16, 1, C, C, rows, factor(W), fast=True))
+                    put(b, db)
             if not chained:
                 acc[id(h)] = lh.matmul_nt_sum3([g for g, _ in gs], [w for _, w in gs], rows, C, C, residual=acc.get(id(h)))
+        if parts_w:   # 四个权重的拆 K 部分和一次加完(和各自单独 column_sum 逐位相同,1/S 乘在这一轮)
+            sums = lh.column_sum_x4([part for _, part, _ in parts_w], split, C * C,
+                                    [1.0 if f is None else f for _, _, f in parts_w])
+            for (W, _, _), dW in zip(parts_w, sums):
+                put(W, dW)
         grads = []
         for i, t in enumerate(parents):
             g = acc.get(id(t))

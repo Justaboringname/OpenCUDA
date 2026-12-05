@@ -14,6 +14,9 @@ attention_scores / attention_mix(直接在 [B·T × C] 排布上按头取子矩�
 causal_softmax_backward / layer_norm(和 layer3_transformer 的同名函数逐位相同,另写或只写 half)、attention_softmax /
 attention_softmax_backward(打分并进 softmax)、to_half_x4、linear_x3、matmul_nt_sum3(几次合成一次 launch);
 linear 的 float_out = False、matmul 的 half_out = True 是只写 half 的两种。
+少发 launch(第 6 版,第 4 层的 COLSUM_ONE_LAUNCH、BATCH_NODE_GRADS):column_sum、linear_grad、layer_norm_backward 的
+once = True(按列求和的几轮一次 launch 做完,段数 2 到 16 时;见 _make_once_plan),column_sum_x4、linear_grad_x4(形状相同的
+最多 4 份一次 launch)。都和原来的做法逐位相同。
 输出照常 rt.malloc;它会复用缓存里的旧 buffer(见第 2 层的 empty_cache),所以每个函数都把输出整块写满。
 """
 import numpy as np
@@ -22,10 +25,58 @@ from . import layer2_runtime as rt
 from .layer3_blas import _BLOCK, _SIMDGROUPS_4, _blocks, _kernel as _kernel_default, _need
 
 _PASS_BLOCK = 128   # 按列求和这几个 kernel 每个 threadgroup 的线程数(依据见 half.metal 的「反向的按列求和」)
+_ONCE_MIN_GROUPS = 16       # 按列求和一次做完(*_once)时,每组列数取到 threadgroup 至少有这么多个为止(依据见 _once_plan)
+_ONCE_MAX_SEGMENTS = 256    # 段数超过它,旧做法要三轮,一次做完的加法顺序不一样(见 half.metal 的「按列求和一次做完」)
+ONCE_SEGMENT_LIMIT = 16     # 段数超过它时一次做完反而慢,退回两轮(依据见 _once_plan);和上一个不同,这个只管快慢、不管对错
+
+
+_kernels = {}   # (文件名, kernel 名) → Kernel。第 2 层本来就缓存,这里再记一份,省掉每次 launch 前两层查找(第 6 版,主机端开销)
 
 
 def _kernel(filename, name):
-    return rt.load_module(filename, rt.LANGUAGE_VERSION_4_0).kernel(name)
+    kernel = _kernels.get((filename, name))
+    if kernel is None:
+        kernel = _kernels[filename, name] = rt.load_module(filename, rt.LANGUAGE_VERSION_4_0).kernel(name)
+    return kernel
+
+
+_plans = {}   # _once_plan 的结果,按 (kernel 名, rows, cols, ONCE_SEGMENT_LIMIT) 记下(每步训练同样的形状要问二十来次)
+
+
+def _once_plan(name, rows, cols):
+    """按列求和一次做完怎么发,见 _make_once_plan;同样的问题只算一次。"""
+    key = (name, rows, cols, ONCE_SEGMENT_LIMIT)
+    if key not in _plans:
+        _plans[key] = _make_once_plan(name, rows, cols)
+    return _plans[key]
+
+
+def _make_once_plan(name, rows, cols):
+    """按列求和一次做完(half.metal 的 *_once)怎么发:返回 (kernel, 每组列数 cpt, 每组线程数, threadgroup 个数);
+    只有 1 段(旧做法本来就一次 launch)、段数超过 _ONCE_MAX_SEGMENTS 或 ONCE_SEGMENT_LIMIT、或者一组放不下全部段时返回
+    None,调用方退回旧做法。
+    每组的列数 cpt:从 32、16、8、4 里取最大的、而且 threadgroup 还有至少 _ONCE_MIN_GROUPS 个的那个(一组的线程数 = 段数 × cpt
+    不超过上限);都不够 16 组(列很少)时取 4。cpt 大,一个 SIMD-group 读同一行连续的字节多;threadgroup 少了又喂不饱 GPU。
+    2026-12-04 在 M5 Max 上量(同一个 command buffer 里连录 40 次,GPU 时间 / 40,「两轮」是第一轮加第二轮两次 launch,µs):
+      4096 行(16 段)× 128 列:linear_grad 两轮 29.0,cpt 32 / 16 / 8 / 4 是 10.8 / 8.8 / 9.2 / 9.9;× 512 列:18.5 对 17.9 / 20.5 /
+      21.2 / 26.7;× 81 列:7.8 对 16.8 / 12.5 / 11.1 / 10.7。8192 行(32 段)× 192 列:14.3 对 19.7 / 16.0 / 15.4 / 27.3;× 768 列
+      的 linear_grad_relu:163.7 对 155.1 / 174.4 / 187.1 / 206.0。
+    为什么段数多了退回(ONCE_SEGMENT_LIMIT = 16,也就是 4096 行以内):一组要装下一列的全部段,段数 × cpt 又不能超过 1024,
+    段数一多,要么 cpt 小(读的连续字节少),要么 threadgroup 少。段数 64(大配置的 16384 行)时 cpt 最大 16,宽的明显慢:
+    16384 × 1536 的 linear_grad_relu 两轮 728.8,一次做完 777.9;× 384 列 158.6 对 178.1;81 列 23.5 对 44.4。段数 32(中配置的
+    8192 行)时单个 kernel 互有快慢(见上),但中配置受 GPU 限制,省下的 launch 不顶用:训练一步逐 kernel 量(每次 launch 一个
+    command buffer),这几个 kernel 合计 1.396 → 1.438 ms,端到端 105.8 → 104.5 步/秒(各 7 轮的中位数)。小配置(16 段)
+    受 launch 次数限制,一步少 33 次 launch,GPU 时间也少(两轮的 linear_grad 本来就慢),所以只给段数 ≤ 16 的用。"""
+    segments = _blocks(rows)
+    if segments == 1 or segments > min(_ONCE_MAX_SEGMENTS, ONCE_SEGMENT_LIMIT):
+        return None
+    kernel = _kernel("half.metal", name)
+    cap = min(kernel.max_threads_per_block, 1024)   # 1024 是 kernel 里 threadgroup 数组的长度
+    if segments > cap:
+        return None
+    fits = [c for c in (32, 16, 8, 4, 2, 1) if segments * c <= cap]
+    cpt = next((c for c in fits if _blocks(cols, c) >= _ONCE_MIN_GROUPS), min(4, fits[0]))
+    return kernel, cpt, segments * cpt, _blocks(cols, cpt)
 
 
 def to_half(x, n):
@@ -58,15 +109,23 @@ def scale(x, n, s):
     return out
 
 
-def column_sum(x, rows, cols, scale=1.0, fast=True):
+def column_sum(x, rows, cols, scale=1.0, fast=True, once=False):
     """每一列的和乘 scale,返回新的 [cols](x 是 float32 [rows×cols])。和 layer3_blas.column_sum 同样分段(每列 256 行一段)、
     同样一轮轮做到只剩一段、同样的加法顺序,所以 scale = 1 时两者逐位相同;kernel(half.metal 的 column_sum_scale)每次先把
     16 行读进寄存器再按顺序加,读的延迟藏得住,行少列少时快好几倍(4096 行 × 128 列的第一轮 118 µs → 9 µs 左右)。
     scale 只乘在最后一轮(段数 = 1 的那一轮):加完再乘,和「column_sum 之后再 scale()」是同一个乘法,逐位相同。梯度缩放
     除回去(1/LOSS_SCALE)用它,省掉单独的那次 scale。fast = False 时,除了要乘 scale 的最后一轮,其余各轮改用 layer3_blas 的
     column_sum kernel(结果一样;量速度时把「读得快」这一项单独关掉用)。
+    once = True 时,段数在 2 到 256 之间的一次 launch 做完(half.metal 的 column_sum_once:一个 threadgroup 管几列的全部段,
+    第二轮在 threadgroup 内存里加),结果和一轮轮做逐位相同;1 段本来就一次,段数更多的照旧一轮轮做(见 _once_plan)。
     对应 cuDNN 的 cudnnReduceTensor(加法归约),它算 C = alpha·reduce(A) + beta·C,scale 就是 alpha、beta = 0。"""
     _need(x, rows * cols, "x")
+    plan = _once_plan("column_sum_once", rows, cols) if once else None
+    if plan is not None:
+        kernel, cpt, threads, groups = plan
+        out = rt.malloc(4 * cols)
+        kernel.launch(groups, threads, np.uint32(rows), np.uint32(cols), np.uint32(cpt), np.float32(scale), x, out)
+        return out
     while True:
         segments = _blocks(rows)
         last = segments == 1
@@ -83,13 +142,14 @@ def column_sum(x, rows, cols, scale=1.0, fast=True):
         x, rows = out, segments
 
 
-def linear_grad(grad, M, N, y=None, write_gz=False, scale=1.0, fast=True):
+def linear_grad(grad, M, N, y=None, write_gz=False, scale=1.0, fast=True, once=False):
     """Linear 反向的第一遍,一次 launch 读一遍 grad(和 y):返回 (g16, gz, db)。
     * gz = grad·[y > 0](给了 y 时,y 是前向的输出,relu 的掩码),否则就是 grad;
     * g16 是 gz 的 half 副本(和 to_half(gz) 逐位相同),给 dx = gz·Wᵀ、dW = xᵀ·gz 两个矩阵乘;
     * db = gz 按列求和乘 scale(和 column_sum(gz, M, N, scale) 逐位相同:第一轮就在这一遍里,后面几轮照旧);
     * write_gz 时另写一份 float 的 gz 返回(残差那一路要它,而且带 relu 时它不是 grad 本身),否则 gz 返回 None。
     不并的话是 relu_backward、to_half、column_sum 三个 kernel,gz 写一遍、读两遍(见 half.metal 的「反向的按列求和」)。
+    once = True 时 db 的后几轮也并进这一次 launch(linear_grad*_once,条件和做法见 column_sum 的 once),结果逐位相同。
     对应:cuBLASLt 的 epilogue CUBLASLT_EPILOGUE_DRELU_BGRAD 也是一次出 relu 的梯度和 bias 的梯度(cuBLAS 13.5 文档:
     "Apply independently ReLu and Bias gradient to matmul output",bias 梯度写进 CUBLASLT_MATMUL_DESC_BIAS_POINTER
     那块),但它挂在一次矩阵乘的输出上,掩码要另给一个输入(CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER);这里是矩阵乘
@@ -102,22 +162,91 @@ def linear_grad(grad, M, N, y=None, write_gz=False, scale=1.0, fast=True):
     segments = _blocks(M)
     g16 = rt.malloc(2 * M * N)
     gz = rt.malloc(4 * M * N) if write_gz else None
-    part = rt.malloc(4 * segments * N)
     name = "linear_grad" + "_relu" * (y is not None) + "_gz" * write_gz
+    plan = _once_plan(name + "_once", M, N) if once else None
+    part = rt.malloc(4 * (N if plan is not None else segments * N))
     args = [grad] + ([y] if y is not None else []) + [g16] + ([gz] if write_gz else []) + [part]
+    if plan is not None:
+        kernel, cpt, threads, groups = plan
+        kernel.launch(groups, threads, np.uint32(M), np.uint32(N), np.uint32(cpt), np.float32(scale), *args)
+        return g16, gz, part
     _kernel("half.metal", name).launch(_blocks(segments * N, _PASS_BLOCK), _PASS_BLOCK, np.uint32(M), np.uint32(N),
                                        np.float32(scale if segments == 1 else 1.0), *args)
     db = part if segments == 1 else column_sum(part, segments, N, scale, fast)
     return g16, gz, db
 
 
+def _four(bufs, what):
+    """*_x4 kernel 的四个槽:1 到 4 块 buffer,不满 4 块时用最后一块补上(kernel 靠 count 不碰它们)。"""
+    if not 1 <= len(bufs) <= 4:
+        raise ValueError(f"{what} 要 1 到 4 份,收到 {len(bufs)} 份")
+    return list(bufs) + [bufs[-1]] * (4 - len(bufs))
+
+
+def column_sum_x4(xs, rows, cols, scales):
+    """最多 4 份形状相同的按列求和一起做:返回 [column_sum(xs[i], rows, cols, scales[i])],每份和单独调 column_sum(fast = True)
+    逐位相同,只是每一轮所有份一次 launch(half.metal 的 column_sum_scale_x4,grid 第三维是第几份)。注意力节点里四个权重
+    拆 K 之后的相加(rows = 8,一轮)用它,第 4 层的 BATCH_NODE_GRADS。单份的对照见 column_sum(cudnnReduceTensor,它一次
+    归约一个张量);几个张量一次 launch 归约的 cuDNN / cuBLAS 调用,这次没有去文档里找,不写对照。"""
+    if len(scales) != len(xs):
+        raise ValueError(f"{len(xs)} 份输入配了 {len(scales)} 个 scale")
+    for i, x in enumerate(xs):
+        _need(x, rows * cols, f"第 {i} 份输入")
+    count = len(xs)
+    scales = [float(s) for s in scales]
+    kernel = _kernel("half.metal", "column_sum_scale_x4")
+    while True:
+        segments = _blocks(rows)
+        last = segments == 1
+        outs = [rt.malloc(4 * segments * cols) for _ in range(count)]
+        kernel.launch((_blocks(segments * cols, _PASS_BLOCK), 1, count), _PASS_BLOCK, np.uint32(rows), np.uint32(cols),
+                      np.uint32(count), *(np.float32(s if last else 1.0) for s in _four(scales, "scale")),
+                      *_four(xs, "输入"), *_four(outs, "输出"))
+        if last:
+            return outs
+        xs, rows = outs, segments
+
+
+def linear_grad_x4(grads, M, N, scales, once=False):
+    """最多 4 个(不带 relu、不写 gz 的)Linear 反向的第一遍一起做:grads 是几块形状相同的 float [M×N],返回
+    [(g16, db)],每份和单独调 linear_grad(grads[i], M, N, scale=scales[i], once=once)(fast = True)逐位相同。
+    第一遍一次 launch(half.metal 的 linear_grad_x4;once 而且段数合适时是 linear_grad_once_x4,db 直接是最终结果),
+    后面几轮也是几份一起(column_sum_x4)。注意力节点里 v、k、q 三个 Linear 的 db 用它,第 4 层的 BATCH_NODE_GRADS。
+    单份的对照见 linear_grad;几份一次的 cuBLASLt 写法这次没有去文档里找,不写对照。"""
+    if len(scales) != len(grads):
+        raise ValueError(f"{len(grads)} 份梯度配了 {len(scales)} 个 scale")
+    for i, g in enumerate(grads):
+        _need(g, M * N, f"第 {i} 份 grad")
+    count = len(grads)
+    scales = [float(s) for s in scales]
+    segments = _blocks(M)
+    g16s = [rt.malloc(2 * M * N) for _ in range(count)]
+    plan = _once_plan("linear_grad_once_x4", M, N) if once else None
+    if plan is not None:
+        kernel, cpt, threads, groups = plan
+        dbs = [rt.malloc(4 * N) for _ in range(count)]
+        kernel.launch((groups, 1, count), threads, np.uint32(M), np.uint32(N), np.uint32(count),
+                      *(np.float32(s) for s in _four(scales, "scale")), np.uint32(cpt),
+                      *_four(grads, "grad"), *_four(g16s, "g16"), *_four(dbs, "db"))
+        return list(zip(g16s, dbs))
+    parts = [rt.malloc(4 * segments * N) for _ in range(count)]
+    _kernel("half.metal", "linear_grad_x4").launch(
+        (_blocks(segments * N, _PASS_BLOCK), 1, count), _PASS_BLOCK, np.uint32(M), np.uint32(N), np.uint32(count),
+        *(np.float32(s if segments == 1 else 1.0) for s in _four(scales, "scale")),
+        *_four(grads, "grad"), *_four(g16s, "g16"), *_four(parts, "part"))
+    dbs = parts if segments == 1 else column_sum_x4(parts, segments, N, scales)
+    return list(zip(g16s, dbs))
+
+
 def layer_norm_backward(x, gamma, mean, rstd, dy, rows, cols, scale_gamma=1.0, scale_beta=1.0, fuse=True, fast=True,
-                        residual=None):
+                        residual=None, once=False):
     """layer3_transformer.layer_norm_backward 的 half 路径版本,返回新的 (dx, dγ·scale_gamma, dβ·scale_beta),三样都和那边
     (再各自 scale)逐位相同。fuse 时 dx 由 layernorm_backward_dx 算(不写 dy·x̂),dγ、dβ 的第一轮由 layernorm_param_grads
     一遍读 x、dy 现算(见 half.metal),后面几轮用上面的 column_sum;不 fuse 时照旧写出 dy·x̂,再两次 column_sum。
     scale_* 乘在各自求和的最后一轮(梯度缩放除回去)。给了 residual(float32 [rows×cols])时 dx 返回的是 residual + dx,
-    在同一个 kernel 里加(和 layer3_blas.add(residual, dx) 逐位相同)。PyTorch:aten 的 native_layer_norm_backward。"""
+    在同一个 kernel 里加(和 layer3_blas.add(residual, dx) 逐位相同)。once = True 时 dγ、dβ 的后几轮并进第一轮那次 launch
+    (fuse 时是 layernorm_param_grads_once;不 fuse 时交给 column_sum 的 once),结果逐位相同。
+    PyTorch:aten 的 native_layer_norm_backward。"""
     for buf, count, what in [(x, rows * cols, "x"), (gamma, cols, "gamma"), (mean, rows, "mean"),
                              (rstd, rows, "rstd"), (dy, rows * cols, "dy")]:
         _need(buf, count, what)
@@ -132,9 +261,16 @@ def layer_norm_backward(x, gamma, mean, rstd, dy, rows, cols, scale_gamma=1.0, s
         else:
             kernel = _kernel("half.metal", "layernorm_backward_res")
         kernel.launch(_blocks(rows), _BLOCK, np.uint32(rows), np.uint32(cols), x, gamma, mean, rstd, dy, *res, dx, dy_xhat)
-        return (dx, column_sum(dy_xhat, rows, cols, scale_gamma, fast), column_sum(dy, rows, cols, scale_beta, fast))
+        return (dx, column_sum(dy_xhat, rows, cols, scale_gamma, fast, once), column_sum(dy, rows, cols, scale_beta, fast, once))
     _kernel("half.metal", "layernorm_backward_dx" + "_res" * (residual is not None)).launch(
         _blocks(rows), _BLOCK, np.uint32(rows), np.uint32(cols), x, gamma, mean, rstd, dy, *res, dx)
+    plan = _once_plan("layernorm_param_grads_once", rows, cols) if once else None
+    if plan is not None:
+        kernel, cpt, threads, groups = plan
+        dgamma, dbeta = rt.malloc(4 * cols), rt.malloc(4 * cols)
+        kernel.launch(groups, threads, np.uint32(rows), np.uint32(cols), np.uint32(cpt), np.float32(scale_gamma),
+                      np.float32(scale_beta), x, mean, rstd, dy, dgamma, dbeta)
+        return dx, dgamma, dbeta
     segments = _blocks(rows)
     one = segments == 1
     part_g, part_b = rt.malloc(4 * segments * cols), rt.malloc(4 * segments * cols)
@@ -193,7 +329,7 @@ def matmul(a, b, batch, M, N, K, trans_a=False, trans_b=False, split=1, scale=1.
                              f"trans_a {trans_a}、trans_b {trans_b}、段数 {split}、residual {residual is not None}")
         c16 = rt.malloc(2 * M * N)
         _kernel("half.metal", "matmul_half_nt_h16only").launch((_blocks(N, 64), _blocks(M, 64)), _SIMDGROUPS_4,
-                                                               *(np.uint32(v) for v in (M, N, K)), a, b, c16)
+                                                               np.uint32(M), np.uint32(N), np.uint32(K), a, b, c16)
         return c16
     if residual is not None:
         if batch != 1 or trans_a or not trans_b or split != 1:
@@ -202,7 +338,7 @@ def matmul(a, b, batch, M, N, K, trans_a=False, trans_b=False, split=1, scale=1.
         _need(residual, M * N, "residual")
         c = rt.malloc(4 * M * N)
         _kernel("half.metal", "matmul_half_nt_res").launch((_blocks(N, 64), _blocks(M, 64)), _SIMDGROUPS_4,
-                                                           *(np.uint32(v) for v in (M, N, K)), a, b, residual, c)
+                                                           np.uint32(M), np.uint32(N), np.uint32(K), a, b, residual, c)
         return c
     if split > 1:
         if batch != 1 or not trans_a or trans_b or K % split:
@@ -216,7 +352,7 @@ def matmul(a, b, batch, M, N, K, trans_a=False, trans_b=False, split=1, scale=1.
     name = "matmul_half_" + "nt"[trans_a] + "nt"[trans_b]
     # 每组 128 个线程(4 个 SIMD-group):少发不报错,静默算错,见 half.metal
     _kernel("half.metal", name).launch((_blocks(N, 64), _blocks(M, 64), batch), _SIMDGROUPS_4,
-                                       *(np.uint32(v) for v in (batch, M, N, K)), a, b, c)
+                                       np.uint32(batch), np.uint32(M), np.uint32(N), np.uint32(K), a, b, c)
     return c
 
 
@@ -245,7 +381,7 @@ def linear(a, b, M, N, K, bias=None, residual=None, relu=False, half_out=False, 
             raise ValueError("只写 half 的 linear 只做了带 bias、不带残差、不过 relu 的那一种")
         c16 = rt.malloc(2 * M * N)
         _kernel("half.metal", "linear_half_bias_h16only").launch((_blocks(N, 64), _blocks(M, 64)), _SIMDGROUPS_4,
-                                                                 *(np.uint32(v) for v in (M, N, K)), a, b, bias, c16)
+                                                                 np.uint32(M), np.uint32(N), np.uint32(K), a, b, bias, c16)
         return None, c16
     c = rt.malloc(4 * M * N)
     c16 = rt.malloc(2 * M * N) if half_out else None
@@ -253,7 +389,7 @@ def linear(a, b, M, N, K, bias=None, residual=None, relu=False, half_out=False, 
     args = [a, b] + [x for x in (bias, residual) if x is not None] + [c] + ([c16] if half_out else [])
     # 每组 128 个线程(4 个 SIMD-group),和 matmul 一样
     _kernel("half.metal", name).launch((_blocks(N, 64), _blocks(M, 64)), _SIMDGROUPS_4,
-                                       *(np.uint32(v) for v in (M, N, K)), *args)
+                                       np.uint32(M), np.uint32(N), np.uint32(K), *args)
     return c, c16
 
 
@@ -270,7 +406,7 @@ def linear_x3(a, bs, biases, M, N, K):
         _need(bias, N, f"bias{i}")
     outs = [rt.malloc(2 * M * N) for _ in range(3)]
     _kernel("half.metal", "linear_half_bias_h16only_x3").launch((_blocks(N, 64), _blocks(M, 64), 3), _SIMDGROUPS_4,
-                                                                *(np.uint32(v) for v in (M, N, K)), a, *bs, *biases, *outs)
+                                                                np.uint32(M), np.uint32(N), np.uint32(K), a, *bs, *biases, *outs)
     return outs
 
 
@@ -295,7 +431,7 @@ def attention_scores(a, b, batch, heads, T, D):
     c = rt.malloc(4 * n * T * T)
     # 每组 128 个线程(4 个 SIMD-group),和 matmul 一样
     _kernel("half.metal", "attention_nt").launch((_blocks(T, 64), _blocks(T, 64), n), _SIMDGROUPS_4,
-                                                 *(np.uint32(v) for v in (n, heads, T, D)), a, b, c)
+                                                 np.uint32(n), np.uint32(heads), np.uint32(T), np.uint32(D), a, b, c)
     return c
 
 
@@ -313,7 +449,7 @@ def attention_mix(p, b, batch, heads, T, D, trans_a=False, half_out=False):
     out = rt.malloc((2 if half_out else 4) * batch * T * C)
     name = "attention_nn_h16only" if half_out else "attention_tn" if trans_a else "attention_nn"
     _kernel("half.metal", name).launch((_blocks(D, 64), _blocks(T, 64), n), _SIMDGROUPS_4,
-                                       *(np.uint32(v) for v in (n, heads, T, D)), p, b, out)
+                                       np.uint32(n), np.uint32(heads), np.uint32(T), np.uint32(D), p, b, out)
     return out
 
 
@@ -370,7 +506,7 @@ def attention_softmax(q, k, batch, heads, T, D, scale, keep_float=True):
     name = "attention_softmax" if keep_float else "attention_softmax_h16only"
     outs = [y, y16] if keep_float else [y16]
     # 每组 128 个线程(4 个 SIMD-group);一组管一个头的 64 行
-    _kernel("half.metal", name).launch((1, _blocks(T, 64), n), _SIMDGROUPS_4, *(np.uint32(v) for v in (n, heads, T, D)),
+    _kernel("half.metal", name).launch((1, _blocks(T, 64), n), _SIMDGROUPS_4, np.uint32(n), np.uint32(heads), np.uint32(T), np.uint32(D),
                                        q, k, np.float32(scale), *outs)
     return y, y16
 
@@ -405,6 +541,6 @@ def matmul_nt_sum3(as_, bs, M, N, K, residual=None):
     c = rt.malloc(4 * M * N)
     name = "matmul_half_nt_sum3" + "_res" * (residual is not None)
     res = [] if residual is None else [residual]
-    _kernel("half.metal", name).launch((_blocks(N, 64), _blocks(M, 64)), _SIMDGROUPS_4, *(np.uint32(v) for v in (M, N, K)),
+    _kernel("half.metal", name).launch((_blocks(N, 64), _blocks(M, 64)), _SIMDGROUPS_4, np.uint32(M), np.uint32(N), np.uint32(K),
                                        *as_, *bs, *res, c)
     return c

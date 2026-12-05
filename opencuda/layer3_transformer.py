@@ -1,6 +1,6 @@
 """第 3 层:小 GPT 要的库函数。和 layer3_blas.py 一样只调第 2 层:挑 kernel、算 grid、launch,
 输入输出都是 DeviceBuffer 加形状,输出由函数自己 malloc 好再返回,全部异步。kernel 在
-layer1_kernels/ 的 attention.metal、layernorm.metal、adamw.metal 里。
+layer1_kernels/ 的 attention.metal、layernorm.metal、adamw.metal、adamw_multi.metal(几个参数一次 launch 的 AdamW)里。
 
 GPT 里另外几样直接用 layer3_blas 现成的:Linear 的矩阵乘、加 bias、残差的 add、ReLU、交叉熵,
 以及 LayerNorm 反向里按列求和的 column_sum。
@@ -124,3 +124,33 @@ def adamw_step(p, g, m, v, n, lr, beta1, beta2, eps, weight_decay, bc1, bc2):
     _kernel("adamw.metal", "adamw").launch(
         _blocks(n), _BLOCK, np.uint32(n), *(np.float32(s) for s in (lr, beta1, beta2, eps, weight_decay, bc1, bc2)),
         p, g, m, v)
+
+
+ADAMW_GROUP = 7   # adamw_multi 一次最多几个参数,和 adamw_multi.metal 的 GROUP 一样(7 × 4 块 buffer + 1 个结构体 ≤ 31 个槽)
+
+
+def adamw_multi_step(items, lr, beta1, beta2, eps, weight_decay):
+    """几个参数的 AdamW 一步,一次 launch:items 是最多 ADAMW_GROUP 个 (p, g, m, v, n, bc1, bc2),每个的意思和 adamw_step
+    一样(bc1、bc2 按这个参数自己的步数算)。每个元素算的和分别调 adamw_step 逐位相同(kernel 见 adamw_multi.metal)。
+    同一块 buffer 不能在两个参数里都被写(p、m、v),也不能一边写一边当别的参数的 g 读:同一次 launch 里的线程没有先后,
+    分开调时的先后就丢了(第 4 层的 AdamW 遇到这种情况会把它们分到两次 launch)。
+    PyTorch:torch.optim.AdamW(..., fused=True) 的 step();cuBLAS、cuDNN 里没有优化器。"""
+    if not 1 <= len(items) <= ADAMW_GROUP:
+        raise ValueError(f"adamw_multi_step 一次收 1 到 {ADAMW_GROUP} 个参数,收到 {len(items)} 个")
+    meta = np.zeros(8 + 7 + 7 + 5, np.uint32)   # 结构体 AdamWGroup:start[8]、bc1[7]、bc2[7]、lr、β1、β2、eps、weight_decay
+    floats = meta.view(np.float32)
+    total = 0
+    for j, (p, g, m, v, n, bc1, bc2) in enumerate(items):
+        for buf, what in [(p, "p"), (g, "g"), (m, "m"), (v, "v")]:
+            _need(buf, n, f"第 {j} 个参数的 {what}")
+        meta[j] = total
+        total += n
+        floats[8 + j], floats[15 + j] = bc1, bc2   # 和 adamw_step 的 np.float32(·) 一样舍入
+    if total >= 2 ** 32:
+        raise ValueError(f"一次 {total} 个元素,kernel 用 uint 下标,要小于 2³²")
+    meta[len(items):8] = total
+    floats[22:27] = lr, beta1, beta2, eps, weight_decay
+    buffers = []
+    for j in range(ADAMW_GROUP):   # 不满 7 个时后面的槽位重复绑最后一个参数的 buffer(0 个元素,不会被读写)
+        buffers += items[min(j, len(items) - 1)][:4]
+    _kernel("adamw_multi.metal", "adamw_multi").launch(_blocks(total), _BLOCK, meta, *buffers)

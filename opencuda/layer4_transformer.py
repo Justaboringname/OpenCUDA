@@ -14,7 +14,8 @@ LayerNorm、位置嵌入的反向闭包在混合精度时把求和交给 layer4_
 和 PyTorch 不同的地方:
 * 词嵌入不是查表,而是 one-hot 乘嵌入表(见 GPT.__call__)。
 * 激活一律留成二维 [B·T × C],批大小 B 由调用方告诉需要它的运算;注意力内部才是三维 (B·H, T, D)。
-* AdamW 的 step() 用完梯度把 .grad 设成 None,和 layer4_nn.SGD 一样。
+* AdamW 的 step() 用完梯度把 .grad 设成 None,和 layer4_nn.SGD 一样;一次 launch 更新最多 7 个参数(FUSE_ADAMW,
+  像 PyTorch 的 fused=True,和每个参数一次逐位相同)。
 """
 import math
 
@@ -351,13 +352,18 @@ def load_gpt(path):
 
 # ---------------------------------------------------------------- 优化器
 
+FUSE_ADAMW = True   # AdamW.step() 几个参数一次 launch(adamw_multi,第 6 版);False 回到每个参数一次 adamw。逐位相同,每次 step 时读
+
+
 class AdamW:
     """对应 torch.optim.AdamW(params, lr, betas, eps, weight_decay),默认值也一样;传进来的参数全都做
-    权重衰减(PyTorch 传一个参数列表时也是这样)。每个参数一个 adamw kernel(公式见 adamw.metal),
-    m、v 两块状态在 GPU 上,和参数一样大,从 0 起步。
+    权重衰减(PyTorch 传一个参数列表时也是这样)。公式见 adamw.metal,m、v 两块状态在 GPU 上,和参数一样大,从 0 起步。
+    FUSE_ADAMW 开着(默认)时一次 launch 更新最多 7 个参数(adamw_multi.metal,像 PyTorch 的 fused=True),关掉就是每个参数
+    一个 adamw kernel;两种做法每个元素的算式一样,逐位相同。小 GPT 最小的配置一步 54 个参数,54 次 launch 变 8 次。
 
     每个参数各记自己更新了几步,和 PyTorch 的 state["step"] 一样:这一步没拿到梯度的参数不更新,也不加步数。
     step() 用完梯度把 .grad 设成 None(见 layer4_nn.SGD)。改 self.lr 就能调学习率。
+    同一个 Tensor 在 params 里出现两次时,和以前一样只按第一次出现的那份状态更新一次(更新完 .grad 就是 None 了)。
     """
 
     def __init__(self, params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01):
@@ -367,11 +373,36 @@ class AdamW:
         self.steps = [0] * len(self.params)
 
     def step(self):
+        if not FUSE_ADAMW:
+            for i, (p, (m, v)) in enumerate(zip(self.params, self.state)):
+                if p.grad is None:
+                    continue
+                self.steps[i] += 1
+                t = self.steps[i]
+                lt.adamw_step(p.buf, p.grad.buf, m, v, p.size, self.lr, self.beta1, self.beta2, self.eps,
+                              self.weight_decay, 1.0 - self.beta1 ** t, 1.0 - self.beta2 ** t)
+                p.grad = None
+            return
+        group, written, read = [], set(), set()   # 这一组要写、要读的 buffer(按对象),防止同一块 buffer 在一次 launch 里又读又写
         for i, (p, (m, v)) in enumerate(zip(self.params, self.state)):
             if p.grad is None:
                 continue
             self.steps[i] += 1
             t = self.steps[i]
-            lt.adamw_step(p.buf, p.grad.buf, m, v, p.size, self.lr, self.beta1, self.beta2, self.eps,
-                          self.weight_decay, 1.0 - self.beta1 ** t, 1.0 - self.beta2 ** t)
+            g = p.grad.buf
+            mine = {id(p.buf), id(m), id(v)}
+            if group and (mine & (written | read) or id(g) in written):   # 和组里的撞了:先把组里的更新掉,保住原来的先后
+                self._launch(group)
+                group, written, read = [], set(), set()
+            group.append((p.buf, g, m, v, p.size, 1.0 - self.beta1 ** t, 1.0 - self.beta2 ** t))
+            written |= mine
+            read.add(id(g))
             p.grad = None
+            if len(group) == lt.ADAMW_GROUP:
+                self._launch(group)
+                group, written, read = [], set(), set()
+        if group:
+            self._launch(group)
+
+    def _launch(self, group):
+        lt.adamw_multi_step(group, self.lr, self.beta1, self.beta2, self.eps, self.weight_decay)

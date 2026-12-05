@@ -187,7 +187,7 @@ kernel void saxpy(constant uint&      n         [[buffer(0)]],
 CUDA 那一栏取自 `examples/cuda_dialect.py` 里的源码字符串;`saxpy.metal` 开头的注释里是同一个 kernel。两边的函数体一模一样。不同的地方,照那段注释的说明:
 
 1. `__global__` 换成 `kernel`。
-2. 每个指针都要写明地址空间。`device` 就是 CUDA 的全局内存。`n`、`a` 这类标量写成 `constant` 引用,CPU 这边用 `setBytes` 把值抄进去。每个参数有一个编号的槽位 `[[buffer(i)]]`,CPU 按槽位绑定参数。
+2. 每个指针都要写明地址空间。`device` 就是 CUDA 的全局内存。`n`、`a` 这类标量写成 `constant` 引用,CPU 这边用 `setBytes` 把值抄进去;按值传的结构体(`constant S& s`,一次更新几个参数的 AdamW 用它)也一样整块抄进去,不到 4 KB 才行。每个参数有一个编号的槽位 `[[buffer(i)]]`,CPU 按槽位绑定参数。
 3. `threadIdx`、`blockIdx`、`blockDim` 不是全局变量,而是带属性的参数,用到哪个才声明哪个。算下标那一行的注释说,`block_idx * block_dim + thread_idx` 在 MSL 里有现成的属性 `[[thread_position_in_grid]]`,别的 kernel 直接用它。
 
 `if (i < n)` 是因为 grid 按整块向上取整:最后一个 block 可能有线程落在数组末尾之外,它们什么都不做。
@@ -366,7 +366,7 @@ return self.proj(merge_heads(bmm(weights, v), batch))      # (B·H, T, D) → [B
 
 #### GPT 部分加了什么
 
-7 个 kernel,放在 3 个文件里;第 3 层、第 4 层各一个文件;这 5 个文件共 731 行。其余都和 MNIST 网络共用:`Linear` 的矩阵乘和加 bias、残差连接的 `add`、ReLU、交叉熵,以及 LayerNorm 反向要用的 `column_sum`。下表里 CUDA 和 PyTorch 的对应照抄自 kernel 文件开头和 docstring,这些对照是对着官方文档核过的。
+7 个 kernel,放在 3 个文件里;第 3 层、第 4 层各一个文件;这 5 个文件共 731 行(后来加的 `adamw_multi.metal` 不算在内,见表的最后一行)。其余都和 MNIST 网络共用:`Linear` 的矩阵乘和加 bias、残差连接的 `add`、ReLU、交叉熵,以及 LayerNorm 反向要用的 `column_sum`。下表里 CUDA 和 PyTorch 的对应照抄自 kernel 文件开头和 docstring,这些对照是对着官方文档核过的。
 
 | kernel(文件) | 做什么 | 对应 |
 |:--|:--|:--|
@@ -375,6 +375,7 @@ return self.proj(merge_heads(bmm(weights, v), batch))      # (B·H, T, D) → [B
 | `causal_softmax_forward`、`causal_softmax_backward`(`attention.metal`) | 按行算 softmax(scale·x),第 r 行只看前 r % T + 1 个数,其余是 0。反向直接用前向的输出,不重算。 | 前向没有一个 cuDNN 调用直接对应:`cudnnSoftmaxForward` 没有掩码,它的 alpha 乘在结果上,不缩放输入。反向对应 `cudnnSoftmaxBackward`,取 alpha = scale、beta = 0。PyTorch:`(x * scale).masked_fill(mask, float("-inf")).softmax(-1)`。 |
 | `layernorm_forward`、`layernorm_backward`(`layernorm.metal`) | 每行做 LayerNorm,ε = 1e-5。前向顺手存下每行的均值和 1/√(方差 + ε) 给反向用;反向逐格写出 dy·x̂,γ、β 的梯度要的求和交给 `column_sum`。 | PyTorch:`torch.native_layer_norm`(同样返回 (y, mean, rstd))和 aten 算子 `native_layer_norm_backward`。cuBLAS 没有对应。cuDNN 旧 API 的 `cudnnNormalizationForwardTraining` 只有逐激活、逐通道两种模式,也没有直接对应。 |
 | `adamw`(`adamw.metal`) | AdamW 的一步,原地更新,一个线程管参数的一个元素。 | `torch.optim.AdamW` 的 `step()`。cuBLAS、cuDNN 里没有优化器。 |
+| `adamw_multi`(`adamw_multi.metal`) | 同样的一步,一次发射更新最多 7 个参数,每个参数用自己的步数;每个元素的算式和 `adamw` 一样,结果逐位相同。`AdamW` 默认用它。 | `torch.optim.AdamW(..., fused=True)` 的 `step()`。 |
 
 其中两条是从文档的定义推出来的,不是文档的原话:拿 `cudnnTransformTensor` 当换轴用,以及 `cudnnSoftmaxBackward` 取 alpha = scale。
 
@@ -397,7 +398,7 @@ return self.proj(merge_heads(bmm(weights, v), batch))      # (B·H, T, D) → [B
 
 - **嵌入不需要新 kernel。** PyTorch 的 `nn.Embedding` 是查表取行,反向要把每个位置的梯度加回它取的那一行。同一个字符出现多次,就有多个线程往同一行加,GPU 上要用原子加,或者先排序。这里的词嵌入是 `one_hot(idx) @ table`:前向取出的一样是那几行,反向是普通的矩阵乘,没有竞争。代价是乘法多做了词表大小那么多倍(大多是乘 0),而且 one-hot 是在主机上建的,每次前向多一个同步点。位置嵌入复用 `add_bias` kernel。只有序列长度正好等于上下文长度时,位置表才能求梯度,训练时总是这样。
 - **结构。** pre-LN;激活用 ReLU,GPT-2 用 GELU;没有 dropout;输出层不和词嵌入共享权重。
-- **AdamW 对每个参数都做权重衰减**,包括 LayerNorm 的 γ、β 和所有的 bias;nanoGPT 不给这些做衰减。PyTorch 的 `AdamW` 收到一个参数列表时,做法和这里一样。每个参数各记自己的步数,和 PyTorch 的 `state["step"]` 一样;`step()` 用完把 `.grad` 设成 `None`,和 `layer4_nn.py` 里的 `SGD` 一样。
+- **AdamW 对每个参数都做权重衰减**,包括 LayerNorm 的 γ、β 和所有的 bias;nanoGPT 不给这些做衰减。PyTorch 的 `AdamW` 收到一个参数列表时,做法和这里一样。每个参数各记自己的步数,和 PyTorch 的 `state["step"]` 一样;`step()` 用完把 `.grad` 设成 `None`,和 `layer4_nn.py` 里的 `SGD` 一样。`step()` 默认一次发射更新最多 7 个参数(`adamw_multi`;`layer4_transformer.FUSE_ADAMW` 关掉就是每个参数发射一次),两种做法逐位相同。
 - **LayerNorm 的方差分两遍算**,先求均值,再求差的平方的均值。一遍算的公式(平方的均值减均值的平方)在均值比波动大得多时是两个大数相减,有效数字会抵消掉。ε 写死为 1e-5。
 
 #### GPT 的结果
@@ -471,7 +472,7 @@ him be imagined that the guardians of the law. And if he who does
 
 **`column_sum` 分段求和。** LayerNorm 的 γ、β 和每个 bias 的梯度,都要把所有行按列加起来:GPT 里行数是 B·T,4,096 到 16,384;强化学习里是 2,048,000 行。原来一个线程顺着加一整列,只有列数那么多个线程在干活,这个 kernel 占了 GPT 训练 GPU 时间的 32% 到 46%。现在每列按 256 行切成一段段,一个线程加一段,写出各段的部分和,再一轮轮加到只剩一段,和 `sum_all` 的做法一样(`bias.metal`、`layer3_blas.column_sum`)。行数不超过 256 时和原来逐位相同,所以 MNIST 和造词模型的数字没变;行数更大时求和的顺序变了,GPT 和强化学习的数字在最后一两位上和以前不同。
 
-**混合精度。** `--matmul half` 时,第 4 层所有的矩阵乘(`Linear` 和词嵌入用的 `matmul`、注意力用的 `bmm`,连同它们的反向)把两个输入转成 half(16 位浮点),用 Metal 4 的 `matmul2d` 乘,按 float 累加,输出 float32。LayerNorm、softmax、加法、交叉熵、AdamW 这些运算,以及参数和梯度,都仍是 float32。kernel 在 `half.metal`,和矩阵乘基准测试的第 7 级是同一个 `matmul2d`、同样的安全配置,多了转置标志和批量。开关是 `layer4_half.set_matmul(name)`;库的默认仍是 `naive`,只有 GPT 示例的训练默认打开 `half`。接法上有七点:
+**混合精度。** `--matmul half` 时,第 4 层所有的矩阵乘(`Linear` 和词嵌入用的 `matmul`、注意力用的 `bmm`,连同它们的反向)把两个输入转成 half(16 位浮点),用 Metal 4 的 `matmul2d` 乘,按 float 累加,输出 float32。LayerNorm、softmax、加法、交叉熵、AdamW 这些运算,以及参数和梯度,都仍是 float32。kernel 在 `half.metal`,和矩阵乘基准测试的第 7 级是同一个 `matmul2d`、同样的安全配置,多了转置标志和批量。开关是 `layer4_half.set_matmul(name)`;库的默认仍是 `naive`,只有 GPT 示例的训练默认打开 `half`。接法上有八点:
 
 - **转一次,反复用。** 计算图里算出来的激活,half 副本只转一次,挂在 Tensor 上:同一份喂给 q、k、v 三个 `Linear`,前向和反向也共用。反向进来的梯度也只转一次,dA、dB 共用。参数和输入数据每次前向时现转,副本不挂在参数上,因为优化器会原地改参数,存下来的副本会过时;同一步的反向直接用它的前向转好的那份,那也正是前向实际用到的值。
 - **反向不做显式转置。** dA = dC·Bᵀ、dB = Aᵀ·dC 用 `matmul2d` 的转置标志直接读同一份 half;float32 的路径是先用 `transpose` 做出一份转置矩阵。注意力的 `bmm` 也走 `matmul2d`,一次发射算完一批。
@@ -480,6 +481,7 @@ him be imagined that the guardians of the law. And if he who does
 - **权重梯度沿 K 拆开。** `Linear` 的权重梯度 dW = xᵀ·dC 输出很小(GPT 里 128×128 到 384×1536,4 到 144 个 64×64 的块,一块一个 threadgroup),K = B·T 却很长(4,096 到 16,384),threadgroup 太少,喂不饱 GPU。K 能被 8 整除、输出不超过 48 个块时(只对单个矩阵乘,注意力的批量矩阵乘不拆;输出块多了不拆也喂得饱 GPU,拆了反而慢),把 K 切成 8 段,在同一块内存上当成一批 8 个矩阵乘算,再按列把 8 份部分和加起来。加法的顺序变了,梯度在最后几位上和以前不同。
 - **反向少读写几遍梯度。** 大配置卡在内存带宽上,最小的配置卡在发射次数上,所以反向里有几步合并了,每一处都和以前逐位相同,在 `layer4_half` 里各有一个开关,方便对比。`Linear` 反向的第一遍是一个 kernel(`half.metal` 的 `linear_grad*`):读进上游梯度(ReLU 那层连同前向的输出,当掩码),写出两个反向矩阵乘都要读的 half 副本,顺手把 bias 梯度的第一轮加出来;以前 ReLU 的反向、转 half、按列求和各自把整块梯度再读写一遍。LayerNorm 的反向不再写出 dy·x̂ 让按列求和读回来,一个 kernel 边现算边把 γ、β 的梯度加起来。残差连接让同一个激活收到两份梯度的地方,加法放进产出第二份的那个 kernel 里做(LayerNorm 的反向,或者 q、k、v 共用输入时 dx 那次矩阵乘的 `matmul2d` epilogue),不再单独一次 `add`。反向里的按列求和都先把 16 行读进寄存器、再按原来的顺序加:线程少的时候(4,096 行 × 128 列只有 2,048 个线程),一次读一个数的线程大部分时间在等内存。
 - **注意力合成一个运算。** 注意力那一段原来是十来个运算(q、k、v 三个 `Linear`、三次拆头、`bmm`、softmax、`bmm`、并头、输出投影),每个都写出一块 float 的结果、下一个再读回来转 half;大配置每层光是打分矩阵就是 100 MB。现在整段是计算图里的一个节点(`layer4_half.attention`),中间量不建 Tensor,只写下一步真正要读的那一份:q、k、v 只写 half,而且不拆头,留在 `[B·T × C]` 的排布里;注意力的批量矩阵乘直接在这个排布上按头取子矩阵(`matmul2d` 的张量带行距,第 b 个序列的第 h 个头就是从第 b·T 行、第 h·D 列起的 T 行 D 列);打分不写出去,一个 kernel 沿列一块块现算、直接做因果 softmax,写出反向要的 float 权重和下一个矩阵乘要的 half 副本;权重乘 value 的结果只写 half,直接写到并头之后的位置。反向同样不拆头并头:dP 并进 softmax 的反向,dS 只写 half,dQ、dK、dV 直接写成 `[B·T × C]`,q、k、v 三路传给输入的梯度一个 kernel 加完。一次 permute 都不发。逐位相同靠两件事:softmax 里按行求 max、求和那一步仍是一个线程顺着列加一整行,顺序和原来一样;各个输入收到梯度的先后(先是残差和输出投影,再是 v、k、q 三路)也和原来一样。LayerNorm 的结果接着喂给矩阵乘时,同一个 kernel 顺手写出 half 副本。每一处在 `layer4_half` 里都有开关(`FUSE_ATTENTION` 等五个)。
+- **少发射几次。** 最小的配置卡在发射次数上:主机每发射一次都要几微秒。所以把几处只是「分几次发」的合成一次,算法和加法顺序都不变,逐位相同:bias、γ、β 的梯度按列求和原来要发射两次(先写出每段的部分和,再加一轮),行数不超过 4,096 时改成一个 threadgroup 管几列的全部段,部分和放在 threadgroup 内存里,第二轮在同一个 kernel 里加完(行数更多时一组装不下全部段,要么读得不连续、要么 threadgroup 太少,反而慢,照旧两轮);注意力节点的反向里,v、k、q 三个 `Linear` 的第一遍一次发射,四个权重拆 K 之后的相加一次发射;AdamW 一次发射更新最多 7 个参数(见上面 GPT 一节)。`layer4_half` 里有两个开关(`COLSUM_ONE_LAUNCH`、`BATCH_NODE_GRADS`),AdamW 的开关是 `layer4_transformer.FUSE_ADAMW`。
 
 和 PyTorch、CUDA 的对照,照 `layer4_half.py`、`layer3_half.py` 的 docstring:
 
@@ -526,6 +528,7 @@ him be imagined that the guardians of the law. And if he who does
 - 融合的 `Linear` 和不融合的比:输出、half 副本、每个梯度逐位相同,包括 ReLU 的输入是 NaN、±inf 的情况;训练 GPT 每一步的 loss 两种做法逐位相同。
 - 反向里合并过的 kernel(一次读 16 行的按列求和、`Linear` 反向的第一遍、不写 dy·x̂ 的 LayerNorm 反向、残差处的加法):随机 float 时和它们取代的 kernel 逐位比,小整数时和 numpy 比,行数不整除 16、256,带哨兵尾巴,连发 100 次,输出用缓存里带旧数据的 buffer;梯度缩放的那一除只落在求和的最后一轮。第 4 层的六个开关各自改变了发射的 kernel,梯度一位都不变,全开、全关训练每一步的 loss 逐位相同。
 - 注意力合成一个运算之后的新 kernel(带行距的批量矩阵乘、打分并进 softmax、只写 half 的 softmax 和 LayerNorm、几次合成一次的那几个):每个都和它取代的那串旧 kernel(拆头、矩阵乘、softmax、并头、转 half)逐位比,输入夹 NaN、±inf、±0,形状含 T = 1、17、跨过 64 和 256 的边、D = 5、65,带哨兵尾巴,写进 `[B·T × C]` 的那几个只发一组时别的头的列一格都不能动;连发 100 次,输出用缓存里带旧数据的 buffer。第 4 层的五个开关各自改变了发射的 kernel、梯度一位都不变;合成的注意力和一步步做的比,输出和每个梯度逐位相同,包括同一个参数用了两次、残差就是输入、某些输入不要梯度、输入另有用处、`no_grad()` 这些接法。
+- 少发射几次的新 kernel(按列求和一次做完、几份一起做):和它们取代的做法(第一轮加第二轮,或者分开发射几次)逐位比,输入夹 NaN、±inf、±0,小整数时和 numpy 精确相等;段数 1、2、16、17、64、256,行数不整除 16、256,列数不整除每组列数,grid 多发一组,带哨兵尾巴,没用到的槽位一个字节都不能动;连发 100 次,输出用缓存里带旧数据的 buffer。第 3 层什么时候一次做完、什么时候退回(段数超过 256 时旧做法要三轮,必须退回)。第 4 层的两个开关各自改变了发射的 kernel、梯度一位都不变;注意力节点的各种接法(拆 K、不拆 K)开关开、关都和一步步做的比过。一次更新几个参数的 AdamW 在 `tests/test_transformer.py`:kernel 和每个参数一次的 `adamw` 逐位比(参数大小有 1 和不整除 256 的,各自步数不同);`step()` 在 11 个参数、有的步没有梯度、学习率每步变、同一个参数出现两次、两个参数共用一块 buffer 时都和每个参数一次逐位相同。
 - 整个 GPT 在 half 下的 loss 和每个参数的梯度,和一份在同样位置舍入成 half 的 float64 MLX 参照对拍。这是一致性判据,不是严格的舍入误差界。
 - 缓存分配器:从缓存拿出来的 buffer 先整块填满 0xFF 再交出去,MNIST、GPT(`naive` 和 half)、强化学习的结果都要和关掉缓存时逐位相同。漏写了输出的 kernel,这样就藏不住。
 
@@ -889,7 +892,7 @@ python3 -m pytest tests/test_matmul_ladder.py -q
 
 | 路径 | 是什么 |
 |:--|:--|
-| `opencuda/layer1_kernels/*.metal` | 第 1 层:19 个 kernel 文件(`attention.metal`、`layernorm.metal`、`adamw.metal` 给 GPT;`cartpole.metal`、`reinforce.metal` 给强化学习;`half.metal` 给混合精度)。每个文件开头写了想法、等价的 CUDA 写法和坑。 |
+| `opencuda/layer1_kernels/*.metal` | 第 1 层:20 个 kernel 文件(`attention.metal`、`layernorm.metal`、`adamw.metal`、`adamw_multi.metal` 给 GPT;`cartpole.metal`、`reinforce.metal` 给强化学习;`half.metal` 给混合精度)。每个文件开头写了想法、等价的 CUDA 写法和坑。 |
 | `opencuda/layer1_kernels/README.md` | 对照表:CUDA 的内置变量、地址空间、屏障和 MSL 里的名字并排,带出处 |
 | `opencuda/layer1_cuda_dialect.py` | 第 1 层:CUDA 方言垫片 |
 | `opencuda/layer2_runtime.py` | 第 2 层:运行时,含缓存分配器和 `empty_cache` |
@@ -921,13 +924,13 @@ MTL_DEBUG_LAYER=1 python3 -m pytest tests -q
 在测试机上,两条都报告 917 passed。第二条打开 Metal 的 API 校验层,便宜地再查一遍运行时对 Metal 的用法。
 
 - **`test_kernels.py`** 每个 kernel 和 numpy 对拍,包括元素数不整除 block 的尺寸,以及 block 不是 2 的幂的情况。输出 buffer 后面带一段哨兵尾巴,kernel 越界写了就能抓到。
-- **`test_runtime.py`** 测错误路径、异步语义和内存。内存测试同时看 GPU 内存和还活着的 buffer 个数。还测缓存分配器:用完的 buffer 会被复用,`free()`、给出过视图的、太大的不进缓存,回收的 buffer 要等排队中的 kernel,往缓存里「下毒」之后各个模型的结果逐位不变。
+- **`test_runtime.py`** 测错误路径、异步语义和内存。内存测试同时看 GPU 内存和还活着的 buffer 个数。还测缓存分配器:用完的 buffer 会被复用,`free()`、给出过视图的、太大的不进缓存,回收的 buffer 要等排队中的 kernel,往缓存里「下毒」之后各个模型的结果逐位不变。还测按值传结构体的发射参数。
 - **`test_blas.py`** 测第 3 层的接口,包括 `column_sum` 要分好几轮才加完的行数。
 - **`test_matmul_ladder.py`** 每一级和 numpy(float64)对拍。
 - **`test_autograd.py`** 梯度和一份 numpy 手写的版本对拍,装了 MLX 的话再和 MLX 对拍;还测计算图的生命周期、内存,以及一次简短的训练。
 - **`test_cuda_dialect.py`** 测垫片:每条翻译规则、文件开头的 CUDA 写法在 GPU 上跑、每一种拒绝。
-- **`test_transformer.py`** 测 GPT:kernel 和 numpy 对拍,各个运算和整个模型和 MLX 对拍,AdamW 和 numpy 对拍,还有因果性和内存(见 [GPT 怎么验证的](#gpt-怎么验证的))。
-- **`test_half.py`** 测混合精度:half 的矩阵乘 kernel 和 `Linear` 的 epilogue kernel 和 numpy 对拍,第 3 层的接口、拆 K 和线程数,第 4 层的开关、什么时候拆 K、融合的 `Linear` 和不融合的比、half 副本只转一次、梯度缩放、反向里合并过的 kernel 和六个开关、合成一个运算的注意力和它的五个开关,整个小 GPT 和 MLX 对拍,以及训练可复现、不漏显存(见 [GPT 怎么验证的](#gpt-怎么验证的))。
+- **`test_transformer.py`** 测 GPT:kernel 和 numpy 对拍,各个运算和整个模型和 MLX 对拍,AdamW 和 numpy 对拍、一次更新几个参数的 AdamW 和每个参数一次的逐位比,还有因果性和内存(见 [GPT 怎么验证的](#gpt-怎么验证的))。
+- **`test_half.py`** 测混合精度:half 的矩阵乘 kernel 和 `Linear` 的 epilogue kernel 和 numpy 对拍,第 3 层的接口、拆 K 和线程数,第 4 层的开关、什么时候拆 K、融合的 `Linear` 和不融合的比、half 副本只转一次、梯度缩放、反向里合并过的 kernel 和六个开关、合成一个运算的注意力和它的五个开关、少发射几次的 kernel 和它们的两个开关,整个小 GPT 和 MLX 对拍,以及训练可复现、不漏显存(见 [GPT 怎么验证的](#gpt-怎么验证的))。
 - **`test_rl.py`** 测强化学习:每个 kernel 和 numpy 对拍、环境逐步对拍、带权交叉熵和 MLX 对拍、整个一次更新和独立参照对拍,还有能学会、可复现、内存,以及所有局都走满时梯度为 0(见[强化学习怎么验证的](#强化学习怎么验证的))。
 
 ## 重新生成图

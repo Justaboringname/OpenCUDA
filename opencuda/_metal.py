@@ -64,7 +64,7 @@ MATH_FUNCTIONS_PRECISE = 1             # MTLMathFloatingPointFunctionsPrecise
 PIPELINE_OPTION_BINDING_INFO = 1 << 0  # MTLPipelineOptionBindingInfo
 BINDING_TYPE_BUFFER = 0                # MTLBindingTypeBuffer
 BINDING_ACCESS_READ_ONLY = 0           # MTLBindingAccessReadOnly
-DATA_TYPE_FLOAT, DATA_TYPE_INT, DATA_TYPE_UINT = 3, 29, 33
+DATA_TYPE_STRUCT, DATA_TYPE_FLOAT, DATA_TYPE_INT, DATA_TYPE_UINT = 1, 3, 29, 33
 STATUS_COMPLETED, STATUS_ERROR = 4, 5  # MTLCommandBufferStatus
 LANGUAGE_VERSION_4_0 = (4 << 16) + 0   # MTLLanguageVersion4_0
 

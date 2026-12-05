@@ -1,4 +1,4 @@
-"""第 2 层运行时:错误路径、异步语义、攒着再交、内存。"""
+"""第 2 层运行时:错误路径、异步语义、攒着再交、内存、按值传的结构体参数。"""
 import gc
 import os
 import subprocess
@@ -141,7 +141,8 @@ def test_block_too_large(block):
 
 @pytest.mark.parametrize("grid", [0, (1, 2, 3, 4), (2, -1), 2**32, "4",
                                   1000 / 256,      # 把 // 写成 / 得到 float,不能悄悄截成 3
-                                  (1000 / 256,)])
+                                  (1000 / 256,),
+                                  (0, 1), (1, 2**32), (2, 0, 1), (1, 1, 2**32), (2.0, 1)])   # 两三个 int 的 tuple 走快路,不合法的照旧报错
 def test_bad_grid(grid):
     dx, dy = _saxpy_args()
     with pytest.raises(ValueError, match="整数"):
@@ -152,17 +153,10 @@ class _InjectedError(Exception):
     pass
 
 
-class _EncoderThatFailsToDispatch:
-    """包住真的 encoder,别的调用照常转过去,只有 dispatch 那一步抛异常(模拟录命令中途出错)。"""
-
-    def __init__(self, real):
-        self._real = real
-
-    def __getattr__(self, name):
-        return getattr(self._real, name)
-
-    def dispatchThreadgroups_threadsPerThreadgroup_(self, grid, block):
-        raise _InjectedError()
+def _dispatch_that_fails(grid, block):
+    """顶替 encoder 的 dispatch 那一步,抛异常(模拟录命令中途出错)。launch 用的是 _begin 时取好的 encoder 方法
+    (rt._encode,第 6 版起),所以换的是那里面的 dispatch。"""
+    raise _InjectedError()
 
 
 def test_error_while_encoding_does_not_kill_process(batch16):
@@ -173,13 +167,13 @@ def test_error_while_encoding_does_not_kill_process(batch16):
     out = rt.malloc(4 * 256)
     first = FILL.launch(1, 256, np.uint32(256), np.float32(5.0), out)   # 先开一个 command buffer
     assert _pending(first)
-    real = rt._encoder
-    rt._encoder = _EncoderThatFailsToDispatch(real)
+    real = rt._encode
+    rt._encode = real[:3] + (_dispatch_that_fails,)
     try:
         with pytest.raises(_InjectedError):
             SAXPY.launch(1, 256, np.uint32(256), np.float32(1.0), dx, dy)
     finally:
-        rt._encoder = real
+        rt._encode = real
     assert rt._names == ["fill"] and _pending(first)
     gc.collect()
     SAXPY.launch(1, 256, np.uint32(256), np.float32(1.0), dx, dy)   # 运行时还能用
@@ -933,10 +927,100 @@ def test_host_write_to_reused_buffer_waits_for_pending_work(batch16, how):
     np.testing.assert_array_equal(rt.to_host(reused, np.float32, n * n), 1000.0)
 
 
+def test_dim3_fast_path_matches_general_path():
+    """两个、三个 Python int 的 tuple 走快路(第 6 版):结果和通用的那条一样;numpy 整数、bool、list 走通用的那条。"""
+    for value, want in [((2, 3), (2, 3, 1)), ((2, 3, 4), (2, 3, 4)), ((2**32 - 1, 1), (2**32 - 1, 1, 1)),
+                        ((np.int64(2), 3), (2, 3, 1)), ((True, 2), (1, 2, 1)), ([2, 3], (2, 3, 1)), ((5,), (5, 1, 1))]:
+        got = rt._dim3(value, "grid")
+        assert got == want and all(type(d) is int for d in got), value
+
+
+_STRUCT_SOURCE = """#include <metal_stdlib>
+using namespace metal;
+struct S { uint n[2]; float a; float b[3]; };
+kernel void take(constant S& s [[buffer(0)]], device float* y [[buffer(1)]], constant uint& k [[buffer(2)]],
+                 uint i [[thread_position_in_grid]])
+{
+    if (i < s.n[0]) y[i] = s.a * float(i) + s.b[i % 3] + float(s.n[1]) + float(k);
+}
+struct Big { float x[1024]; };
+kernel void take_big(constant Big& s [[buffer(0)]], device float* y [[buffer(1)]], uint i [[thread_position_in_grid]])
+{
+    if (i < 1) y[i] = s.x[1023];
+}
+"""
+
+
+def _struct_bytes(n, a, b, extra):
+    raw = np.zeros(6, np.uint32)
+    raw[:2] = n, extra
+    raw.view(np.float32)[2:6] = a, *b
+    return raw
+
+
+def test_struct_argument_by_value(batch16):
+    """按值传的结构体(constant S& s,第 6 版,AdamW 几个参数一次 launch 用它):launch 收一个字节数正好的 numpy 数组,用 setBytes
+    当场抄进 command buffer:录完以后再改这个数组,已经录下的 launch 不受影响(攒着还没提交也一样)。"""
+    module = rt.compile(_STRUCT_SOURCE, "struct")
+    take = module.kernel("take")
+    assert take._structs == {0: 24}
+    y = rt.to_device(np.full(8, -1.0, np.float32))
+    raw = _struct_bytes(5, 2.0, (0.5, 0.25, 0.125), 10)
+    first = take.launch(1, 8, raw, y, np.uint32(100))
+    raw.view(np.float32)[2] = 1000.0   # 录完再改:不影响上面那次
+    assert _pending(first)
+    got = rt.to_host(y, np.float32, 8)
+    want = [2.0 * i + (0.5, 0.25, 0.125)[i % 3] + 110.0 for i in range(5)] + [-1.0] * 3
+    np.testing.assert_array_equal(got, np.array(want, np.float32))
+    take.launch(1, 8, raw, y, np.uint32(0))   # 改过的数组,下一次 launch 才看到
+    assert rt.to_host(y, np.float32, 8)[1] == np.float32(1000.0 + 0.25 + 10.0)
+
+
+@pytest.mark.parametrize("bad, error, needle", [
+    (np.zeros(5, np.uint32), ValueError, "24 字节的结构体,收到的数组有 20 字节"),
+    (np.zeros(3, np.float64), TypeError, "float64"),
+    (np.zeros(12, np.uint32)[::2], TypeError, "不连续"),
+    ([0] * 6, TypeError, "要一个 numpy 数组"),
+    (np.float32(1.0), TypeError, "要一个 numpy 数组"),
+])
+def test_struct_argument_rejects(bad, error, needle, batch16):
+    """结构体参数收错了东西:报清楚的错,这次什么都没录(攒着的不受影响)。"""
+    take = rt.compile(_STRUCT_SOURCE, "struct").kernel("take")
+    y = rt.to_device(np.zeros(8, np.float32))
+    before = list(rt._names)
+    with pytest.raises(error, match=needle):
+        take.launch(1, 8, bad, y, np.uint32(0))
+    assert rt._names == before
+    with pytest.raises(TypeError, match="数组要先用 to_device"):   # 不是结构体的槽位照旧不收数组
+        take.launch(1, 8, _struct_bytes(1, 0.0, (0, 0, 0), 0), np.zeros(8, np.float32), np.uint32(0))
+
+
+def test_struct_argument_limited_to_4kb():
+    """setBytes 只收不到 4 KB 的数据(Metal 文档),4096 字节的结构体报错,让调用方改用 DeviceBuffer。"""
+    take_big = rt.compile(_STRUCT_SOURCE, "struct").kernel("take_big")
+    with pytest.raises(ValueError, match="不到 4 KB"):
+        take_big.launch(1, 1, np.zeros(1024, np.float32), rt.to_device(np.zeros(1, np.float32)))
+
+
+def test_poisoned_workloads_reach_the_v6_kernels(monkeypatch):
+    """毒化测试的负载里真的走到了第 6 版的新 kernel(按列求和一次做完、几份一起、AdamW 几个参数一次)。"""
+    seen = set()
+    real = rt.Kernel.launch
+
+    def spy(kernel, grid, block, *args):
+        seen.add(kernel.name)
+        return real(kernel, grid, block, *args)
+    monkeypatch.setattr(rt.Kernel, "launch", spy)
+    _workloads()
+    want = {"column_sum_once", "linear_grad_once", "linear_grad_relu_once", "linear_grad_relu_gz_once",
+            "layernorm_param_grads_once", "column_sum_scale_x4", "linear_grad_x4", "linear_grad_once_x4", "adamw_multi"}
+    assert want <= seen, want - seen
+
+
 def _workloads():
     """毒化测试用的几样训练:MNIST 那样的 MLP 走 3 步 SGD;小 GPT 走 3 步 AdamW(naive 和 half 各一次,half 另有一次
     batch 20,320 行:反向的按列求和要两轮,linear_grad 等的部分和、第二轮也拿到带旧数据的 buffer),之后在 no_grad() 里
-    再前向一次(half 时是注意力节点只写 half 的路径);
+    再前向一次(half 时是注意力节点只写 half 的路径);GPT 里走不到的两种按列求和一次做完(第 6 版)直接调第 3 层各一次;
     强化学习 2 次更新。返回每一步的 loss 和最后的全部参数。数据是随机的,不读 data/。"""
     from opencuda import layer4_half as half
     from opencuda.layer4_autograd import Tensor, cross_entropy, no_grad
@@ -970,6 +1054,13 @@ def _workloads():
             out += [p.numpy() for p in gpt.parameters()]
         finally:
             half.set_matmul(previous)
+    # 第 6 版:GPT 里走不到的两种按列求和一次做完(column_sum_once、带 gz 的 linear_grad),直接调第 3 层
+    from opencuda import layer3_half as lh
+    g = Tensor.from_numpy(r.standard_normal((300, 33)).astype(np.float32))
+    yv = Tensor.from_numpy(r.standard_normal((300, 33)).astype(np.float32))
+    out.append(rt.to_host(lh.column_sum(g.buf, 300, 33, 0.5, once=True), np.float32, 33))
+    g16, gz, db = lh.linear_grad(g.buf, 300, 33, y=yv.buf, write_gz=True, scale=0.5, once=True)
+    out += [rt.to_host(g16, np.float16, 300 * 33), rt.to_host(gz, np.float32, 300 * 33), rt.to_host(db, np.float32, 33)]
     policy = MLP([4, 16, 2], seed=0)
     opt = AdamW(policy.parameters(), lr=1e-2, weight_decay=0.0)
     for _ in range(2):

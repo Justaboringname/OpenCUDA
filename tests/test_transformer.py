@@ -5,7 +5,8 @@
 2. 第 3 层:接口(转置标志、按列求和、原地更新)。
 3. 第 4 层每个新运算:反向闭包收到任意的上游梯度 R,返回的输入梯度和 MLX 的 vjp(向量-雅可比积)对拍。
 4. 整个 GPT:同一组随机权重,loss 和每一个参数的梯度都和 MLX 写的参照实现对拍。这是最要紧的一条。
-5. AdamW 若干步和 numpy 对拍;过拟合一个小 batch;因果性;训练几十步不漏显存。
+5. AdamW 若干步和 numpy 对拍;几个参数一次 launch 的 AdamW(adamw_multi.metal,第 6 版)和每个参数一次的逐位比;
+   过拟合一个小 batch;因果性;训练几十步不漏显存。
 6. 存取权重:存下再读回,参数、logits、接着训练一步都逐位相同;对不上的文件要拒绝。
 
 MLX 的参照全在 CPU 上用 float64 算(MLX 的 float64 只能在 CPU 上),所以误差基本只来自我们的 float32。
@@ -505,6 +506,143 @@ def test_adamw_matches_numpy_over_steps():
     assert opt.steps == [6, 5]
     for p, (want, _, _, _) in zip(params, ref):
         np.testing.assert_allclose(p.numpy(), want, rtol=1e-5, atol=1e-6)
+
+
+# ---------------------------------------------------------------- 第 6 版:AdamW 几个参数一次 launch(adamw_multi.metal)
+
+ADAMW_ARGS = (3e-3, 0.9, 0.999, 1e-8, 0.01)
+
+
+def adamw_meta(sizes, steps, lr, beta1, beta2, eps, wd):
+    """adamw_multi 的结构体(start[8]、bc1[7]、bc2[7]、lr、β1、β2、eps、weight_decay),照 layer3_transformer.adamw_multi_step 排。"""
+    meta = np.zeros(27, np.uint32)
+    f = meta.view(np.float32)
+    meta[:8] = np.concatenate([np.cumsum([0] + list(sizes)), np.full(7 - len(sizes), sum(sizes))])
+    for j, t in enumerate(steps):
+        f[8 + j], f[15 + j] = 1.0 - beta1 ** t, 1.0 - beta2 ** t
+    f[22:27] = lr, beta1, beta2, eps, wd
+    return meta
+
+
+@pytest.mark.parametrize("sizes", [[1], [777], [70001, 1, 300], [255, 256, 257, 1, 13, 4096, 2], [3, 3, 3, 3, 3, 3, 3]])
+@pytest.mark.parametrize("first_step", [False, True])
+def test_adamw_multi_kernel_matches_adamw(sizes, first_step):
+    """adamw_multi 一次更新几个参数(每个参数自己的步数 t,所以 bc1、bc2 各不相同),和每个参数各发一次 adamw 逐位相同。参数大小
+    有 1、不整除 256 的,组的边界落在 threadgroup 中间;grid 多发一个 block;p、m、v 带哨兵尾巴;不满 7 个参数时,空着的槽位绑
+    另外几块哨兵 buffer,一个字节都不许碰。first_step 时 m = v = 0、梯度很小(eps 的位置要对)。"""
+    r = np.random.default_rng(sum(sizes) + first_step)
+    lr, beta1, beta2, eps, wd = ADAMW_ARGS
+    steps = [1 if first_step else 3 + 2 * j for j in range(len(sizes))]
+    host = []
+    for n in sizes:
+        p, g = r.uniform(-1, 1, n).astype(np.float32), r.uniform(-1, 1, n).astype(np.float32)
+        m, v = (r.uniform(-0.1, 0.1, n).astype(np.float32), r.uniform(0, 0.01, n).astype(np.float32))
+        if first_step:
+            g, m, v = g * np.float32(1e-6), np.zeros(n, np.float32), np.zeros(n, np.float32)
+        host.append((p, g, m, v))
+    tail = 300
+    bufs = [(with_tail(p, tail), rt.to_device(g), with_tail(m, tail), with_tail(v, tail)) for p, g, m, v in host]
+    spare = [(with_tail(np.zeros(1, np.float32), tail), with_tail(np.zeros(1, np.float32), tail),
+              with_tail(np.zeros(1, np.float32), tail), with_tail(np.zeros(1, np.float32), tail)) for _ in range(7 - len(sizes))]
+    rt.load_module("adamw_multi.metal").kernel("adamw_multi").launch(
+        blocks_for(sum(sizes), 256) + 1, 256, adamw_meta(sizes, steps, *ADAMW_ARGS), *(b for quad in bufs + spare for b in quad))
+    single = rt.load_module("adamw.metal").kernel("adamw")
+    for (p, g, m, v), (bp, _, bm, bv), n, t in zip(host, bufs, sizes, steps):
+        ref = [rt.to_device(a) for a in (p, g, m, v)]
+        single.launch(blocks_for(n, 256), 256, np.uint32(n), *(np.float32(x) for x in (lr, beta1, beta2, eps, wd)),
+                      np.float32(1.0 - beta1 ** t), np.float32(1.0 - beta2 ** t), ref[0], ref[1], ref[2], ref[3])
+        for got, want in zip((bp, bm, bv), (ref[0], ref[2], ref[3])):
+            np.testing.assert_array_equal(host_and_tail(got, n, tail).view(np.uint32), rt.to_host(want, np.float32, n).view(np.uint32))
+    for quad in spare:
+        for buf in (quad[0], quad[2], quad[3]):
+            np.testing.assert_array_equal(host_and_tail(buf, 1, tail), 0.0)
+
+
+def test_layer3_adamw_multi_step_checks():
+    """adamw_multi_step 一次收 1 到 7 个参数,每块 buffer 的大小都查。"""
+    a, b = blas.upload(rand(10)), blas.upload(rand(9))
+    item = (a, a, a, a, 10, 0.1, 0.001)
+    with pytest.raises(ValueError, match="1 到 7"):
+        lt.adamw_multi_step([], *ADAMW_ARGS)
+    with pytest.raises(ValueError, match="1 到 7"):
+        lt.adamw_multi_step([item] * 8, *ADAMW_ARGS)
+    with pytest.raises(ValueError, match="第 1 个参数的 m"):
+        lt.adamw_multi_step([item, (a, a, b, a, 10, 0.1, 0.001)], *ADAMW_ARGS)
+
+
+def adamw_run(fused, params_spec, wd, monkeypatch, launches):
+    """按 params_spec 建参数、训练 6 步(lr 每步变;某些参数某几步没有梯度),返回 (参数和状态的主机数组, 步数, 每步发的 kernel 名)。"""
+    from opencuda import layer4_transformer as tr
+    monkeypatch.setattr(tr, "FUSE_ADAMW", fused)
+    r = np.random.default_rng(3)
+    tensors = {}
+    params = []
+    for key, shape in params_spec:
+        if key not in tensors:
+            if isinstance(shape, str):   # 和别的参数共用同一块 buffer(两个 Tensor)
+                other = tensors[shape]
+                tensors[key] = Tensor(other.buf, other.shape, requires_grad=True)
+            else:
+                tensors[key] = Tensor.from_numpy(r.uniform(-1, 1, shape).astype(np.float32), requires_grad=True)
+        params.append(tensors[key])
+    opt = AdamW(params, lr=1e-2, betas=(0.9, 0.95), weight_decay=wd)
+    names = []
+    for step in range(6):
+        opt.lr = 1e-2 * (1 + 0.25 * step)
+        for i, (key, _) in enumerate(params_spec):
+            if (i + step) % 5 == 4:   # 这一步没梯度:不更新、不加步数
+                continue
+            p = tensors[key]
+            p.grad = Tensor.from_numpy(r.uniform(-1, 1, p.shape).astype(np.float32))
+        launches.clear()
+        opt.step()
+        names.append([n for n, _ in launches])
+        assert all(t.grad is None for t in tensors.values())
+    out = [t.numpy() for t in tensors.values()]
+    out += [blas.download(x, np.float32, x.nbytes // 4) for m, v in opt.state for x in (m, v)]
+    return out, list(opt.steps), names
+
+
+@pytest.fixture
+def launches(monkeypatch):
+    seen = []
+    real = rt.Kernel.launch
+
+    def spy(kernel, grid, block, *args):
+        seen.append((kernel.name, grid))
+        return real(kernel, grid, block, *args)
+    monkeypatch.setattr(rt.Kernel, "launch", spy)
+    return seen
+
+
+SPECS = {
+    "eleven": [(f"p{i}", s) for i, s in enumerate([(7, 5), (13,), (1,), (300, 257), (1,), (70001,), (3, 3), (513,), (2, 129),
+                                                   (4096,), (17,)])],
+    "same_tensor_twice": [("a", (5, 3)), ("b", (7,)), ("a", (5, 3)), ("c", (300,))],
+    "shared_buffer": [("a", (40,)), ("b", (9,)), ("a2", "a"), ("c", (3,))],
+}
+
+
+@pytest.mark.parametrize("spec", list(SPECS))
+@pytest.mark.parametrize("wd", [0.1, 0.0])
+def test_adamw_fused_step_matches_unfused(spec, wd, monkeypatch, launches):
+    """AdamW.step() 几个参数一次 launch(FUSE_ADAMW)和每个参数一次:6 步之后参数、m、v、步数逐位相同。11 个参数(分两组,7 + 4);
+    每个参数各有几步没梯度(步数不同,同一次 launch 里 bc1、bc2 各不相同);lr 每步变;weight_decay 是 0 和不是 0;同一个 Tensor 在
+    参数表里出现两次(和以前一样只按第一次的状态更新一次);两个 Tensor 共用同一块 buffer(不能进同一次 launch,分两次,先后照旧)。"""
+    a = adamw_run(False, SPECS[spec], wd, monkeypatch, launches)
+    b = adamw_run(True, SPECS[spec], wd, monkeypatch, launches)
+    assert a[1] == b[1]
+    for x, y in zip(a[0], b[0]):
+        np.testing.assert_array_equal(x.view(np.uint32), y.view(np.uint32))
+    for unfused, fused in zip(a[2], b[2]):
+        assert set(unfused) <= {"adamw"} and set(fused) <= {"adamw_multi"}
+        updated = len(unfused)
+        if spec == "eleven":
+            assert len(fused) == -(-updated // 7)
+        if spec == "shared_buffer" and updated:
+            assert len(fused) >= 1
+    if spec == "shared_buffer":   # a 和 a2 都拿到梯度的那几步,分成了两次 launch
+        assert any(len(f) == 2 for f in b[2])
 
 
 def test_overfits_one_small_batch():

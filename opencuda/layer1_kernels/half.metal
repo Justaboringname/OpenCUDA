@@ -2,7 +2,8 @@
 // 第 4 层打开混合精度(layer4_half.set_matmul("half"))后,Linear 和注意力的矩阵乘、连同它们的反向,都走这里:
 // GPT 里 Linear 的前向是文件后半的 linear_half*(矩阵乘的结果在寄存器里加 bias、加残差、过 relu 再写出,见「Linear 的
 // epilogue」一节),其余是 matmul_half_*。「反向的按列求和」一节是 half 路径反向里的按列求和(Linear 的 db 连同 relu 掩码、
-// 转 half 一遍做完,LayerNorm 的 dγ、dβ,梯度缩放除回去的那一乘)。最后几节(第 5 版)是注意力合成一个节点用的:在
+// 转 half 一遍做完,LayerNorm 的 dγ、dβ,梯度缩放除回去的那一乘);紧跟着的两节(第 6 版)是为了少发 launch:按列求和的
+// 几轮在一次 launch 里做完(*_once),注意力节点反向里形状相同的几份一次做(*_x4)。最后几节(第 5 版)是注意力合成一个节点用的:在
 // [B·T × C] 排布上按头取子矩阵的矩阵乘、只写 half 的 softmax 和 LayerNorm、打分并进 softmax、q/k/v 的几处一次做完。
 // 和阶梯第 7 级 matmul_mpp_half(matmul_mpp.metal)是同一个 Metal 4 的 matmul2d,配置一样;多出来的是转置和批量。
 // 要按 Metal 语言 4.0 编译。float → half 的转换不在这里,用 matmul_mpp.metal 的 float_to_half。
@@ -300,17 +301,12 @@ kernel void scale(constant uint&      n   [[buffer(0)]],
 constant constexpr uint SEG = 256;   // 每段 256 行,和 bias.metal 的 column_sum 一样(段长一变,加法顺序就变)
 constant constexpr uint U = 16;      // 一次先读 16 行进寄存器
 
-// 第 i 个线程:第 i / cols 段、第 i % cols 列。in 是要按列加的数(Linear 反向时是 grad);RELU 时用 y > 0 当掩码;
-// GZ、H16 时把套过掩码的值写进 gz(float)、g16(half)。out[i] 是这一段的和,s ≠ 1 时乘上 s。
+// 第 c 列从第 first 行加到第 end - 1 行(一段),返回这一段的和。in 是要按列加的数(Linear 反向时是 grad);RELU 时用 y > 0
+// 当掩码;GZ、H16 时把套过掩码的值写进 gz(float)、g16(half)。column_pass(一轮一段)和下面的 column_once(一次做完)都调它。
 template <bool RELU, bool GZ, bool H16>
-static void column_pass(uint rows, uint cols, float s, device const float* in, device const float* y,
-                        device half* g16, device float* gz, device float* out, uint i)
+static float segment_sum(uint cols, uint first, uint end, uint c, device const float* in, device const float* y,
+                         device half* g16, device float* gz)
 {
-    uint segments = (rows + SEG - 1) / SEG;
-    if (i >= segments * cols) return;
-    uint first = i / cols * SEG, c = i % cols;
-    uint end = first + SEG;
-    if (end > rows) end = rows;
     float acc = 0.0f;
     uint r = first;
     for (; r + U <= end; r += U) {
@@ -335,6 +331,20 @@ static void column_pass(uint rows, uint cols, float s, device const float* in, d
         if (H16) g16[at] = half(v);
         acc += v;
     }
+    return acc;
+}
+
+// 第 i 个线程:第 i / cols 段、第 i % cols 列。out[i] 是这一段的和,s ≠ 1 时乘上 s。
+template <bool RELU, bool GZ, bool H16>
+static void column_pass(uint rows, uint cols, float s, device const float* in, device const float* y,
+                        device half* g16, device float* gz, device float* out, uint i)
+{
+    uint segments = (rows + SEG - 1) / SEG;
+    if (i >= segments * cols) return;
+    uint first = i / cols * SEG, c = i % cols;
+    uint end = first + SEG;
+    if (end > rows) end = rows;
+    float acc = segment_sum<RELU, GZ, H16>(cols, first, end, c, in, y, g16, gz);
     out[i] = s == 1.0f ? acc : acc * s;
 }
 
@@ -355,25 +365,12 @@ kernel void linear_grad_relu_gz(PASS_DIMS, device const float* grad [[buffer(3)]
                                 PASS_I)
 { column_pass<true, true, true>(rows, cols, s, grad, y, g16, gz, part, i); }
 
-// LayerNorm 的 dγ、dβ 的第一轮:part_g[i] = Σ dy·x̂,part_b[i] = Σ dy(这一段、这一列),各自 s ≠ 1 时乘 s。分段、顺序同上。
-kernel void layernorm_param_grads(constant uint&      rows   [[buffer(0)]],
-                                  constant uint&      cols   [[buffer(1)]],
-                                  constant float&     s_g    [[buffer(2)]],
-                                  constant float&     s_b    [[buffer(3)]],
-                                  device const float* x      [[buffer(4)]],
-                                  device const float* mean   [[buffer(5)]],
-                                  device const float* rstd   [[buffer(6)]],
-                                  device const float* dy     [[buffer(7)]],
-                                  device float*       part_g [[buffer(8)]],
-                                  device float*       part_b [[buffer(9)]],
-                                  uint i [[thread_position_in_grid]])
+// LayerNorm 的 dγ、dβ 一段的和:第 c 列从第 first 行到第 end - 1 行,acc_g = Σ dy·x̂,acc_b = Σ dy。
+static void ln_segment_sums(uint cols, uint first, uint end, uint c, device const float* x, device const float* mean,
+                            device const float* rstd, device const float* dy, thread float& acc_g, thread float& acc_b)
 {
-    uint segments = (rows + SEG - 1) / SEG;
-    if (i >= segments * cols) return;
-    uint first = i / cols * SEG, c = i % cols;
-    uint end = first + SEG;
-    if (end > rows) end = rows;
-    float acc_g = 0.0f, acc_b = 0.0f;
+    acc_g = 0.0f;
+    acc_b = 0.0f;
     uint r = first;
     for (; r + U <= end; r += U) {
         float d[U], xhat[U];
@@ -396,8 +393,216 @@ kernel void layernorm_param_grads(constant uint&      rows   [[buffer(0)]],
         acc_g += p;
         acc_b += d;
     }
+}
+
+// LayerNorm 的 dγ、dβ 的第一轮:part_g[i] = Σ dy·x̂,part_b[i] = Σ dy(这一段、这一列),各自 s ≠ 1 时乘 s。分段、顺序同上。
+kernel void layernorm_param_grads(constant uint&      rows   [[buffer(0)]],
+                                  constant uint&      cols   [[buffer(1)]],
+                                  constant float&     s_g    [[buffer(2)]],
+                                  constant float&     s_b    [[buffer(3)]],
+                                  device const float* x      [[buffer(4)]],
+                                  device const float* mean   [[buffer(5)]],
+                                  device const float* rstd   [[buffer(6)]],
+                                  device const float* dy     [[buffer(7)]],
+                                  device float*       part_g [[buffer(8)]],
+                                  device float*       part_b [[buffer(9)]],
+                                  uint i [[thread_position_in_grid]])
+{
+    uint segments = (rows + SEG - 1) / SEG;
+    if (i >= segments * cols) return;
+    uint first = i / cols * SEG, c = i % cols;
+    uint end = first + SEG;
+    if (end > rows) end = rows;
+    float acc_g, acc_b;
+    ln_segment_sums(cols, first, end, c, x, mean, rstd, dy, acc_g, acc_b);
     part_g[i] = s_g == 1.0f ? acc_g : acc_g * s_g;
     part_b[i] = s_b == 1.0f ? acc_b : acc_b * s_b;
+}
+
+// ---------------------------------------------------------------- 按列求和一次做完(*_once,第 6 版,layer4_half 的 COLSUM_ONE_LAUNCH)
+//
+// 上面三种 kernel 一次只做第一轮:写出 [段数 × cols] 的部分和,第 3 层再发一次 column_sum_scale 把它们加起来(段数 ≤ 256 时
+// 那就是最后一轮)。小配置(4096 行,16 段)一步训练里这样的「第二轮」有 33 次 launch,每次每列只加 16 个数,GPU 上几微秒,
+// 主机上一次 launch 的开销却一样不少。*_once 把第二轮并进同一个 kernel:
+//   * 一个 threadgroup 管 cpt 列的全部段,线程数 = 段数 × cpt(第 3 层算好)。第 t 个线程管第 t / cpt 段、
+//     第 tg·cpt + t % cpt 列:相邻线程管同一行的相邻列,读还是连续的。每个线程照上面的写法(segment_sum、ln_segment_sums)
+//     加完自己那一段,部分和写进 threadgroup 内存。
+//   * barrier 之后,每列由管第 0 段的那个线程按段号从小到大把部分和加起来:从 0 起、一个一个加,和 column_sum_scale 的
+//     第二轮同一个顺序(那一轮先读 16 个进寄存器再按顺序加,结果一样);最后乘 s,写出这一列的最终结果。
+//   * 只有 1 段时不再从 0 加一遍,直接用这一段的和(和旧做法只有一轮时一样)。
+// 分段(每段 256 行)、段内的加法顺序、段间的加法顺序都没变,s 也照旧只乘在最后(部分和不乘),所以和「第一轮 + 第二轮」逐位
+// 相同。只用于段数 ≤ 256:更多段时旧做法要三轮(第二轮每 256 个部分和一组先加),一个线程顺着加全部部分和的顺序不一样,
+// 第 3 层退回旧做法;段数 × cpt 也不能超过 pipeline 的线程上限(第 3 层查 max_threads_per_block)。
+// barrier 之前没有按线程分叉的 return:列号越界的线程(cols 不整除 cpt)、多发的 threadgroup 也走到 barrier,只是不读不写
+// (barrier 不是全组都到的话行为未定义)。
+// CUDA 里同样的写法是 __shared__ float part[1024] 加 __syncthreads()(这个文件在方言测试的跳过表里,没有逐位对过)。
+
+constant constexpr uint ONCE_MAX = 1024;   // 一个 threadgroup 最多 1024 个线程,部分和一个线程一格
+
+template <bool RELU, bool GZ, bool H16>
+static void column_once(uint rows, uint cols, uint cpt, float s, device const float* in, device const float* y,
+                        device half* g16, device float* gz, device float* out, threadgroup float* part, uint t, uint tg)
+{
+    uint segments = (rows + SEG - 1) / SEG;
+    uint seg = t / cpt, c = tg * cpt + t % cpt;
+    float acc = 0.0f;
+    if (seg < segments && c < cols) {
+        uint first = seg * SEG, end = first + SEG;
+        if (end > rows) end = rows;
+        acc = segment_sum<RELU, GZ, H16>(cols, first, end, c, in, y, g16, gz);
+    }
+    part[t] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (seg == 0 && c < cols) {   // 管第 0 段的线程:t 就是 t % cpt
+        float total = acc;
+        if (segments > 1) {
+            total = 0.0f;
+            for (uint k = 0; k < segments; ++k) total += part[k * cpt + t];
+        }
+        out[c] = s == 1.0f ? total : total * s;
+    }
+}
+
+#define ONCE_DIMS constant uint& rows [[buffer(0)]], constant uint& cols [[buffer(1)]], constant uint& cpt [[buffer(2)]], \
+                  constant float& s [[buffer(3)]]
+#define ONCE_IDS  uint t [[thread_index_in_threadgroup]], uint tg [[threadgroup_position_in_grid]]
+// 按列求和一次做完,结果乘 s:out[c] = s·Σ_r in[r][c]。
+kernel void column_sum_once(ONCE_DIMS, device const float* in [[buffer(4)]], device float* out [[buffer(5)]], ONCE_IDS)
+{
+    threadgroup float part[ONCE_MAX];
+    column_once<false, false, false>(rows, cols, cpt, s, in, nullptr, nullptr, nullptr, out, part, t, tg);
+}
+// Linear 反向的第一遍连同 db 的全部求和:和 linear_grad、linear_grad_relu、linear_grad_relu_gz 一样写 g16(和 gz),db 直接是最终结果。
+kernel void linear_grad_once(ONCE_DIMS, device const float* grad [[buffer(4)]], device half* g16 [[buffer(5)]],
+                             device float* db [[buffer(6)]], ONCE_IDS)
+{
+    threadgroup float part[ONCE_MAX];
+    column_once<false, false, true>(rows, cols, cpt, s, grad, nullptr, g16, nullptr, db, part, t, tg);
+}
+kernel void linear_grad_relu_once(ONCE_DIMS, device const float* grad [[buffer(4)]], device const float* y [[buffer(5)]],
+                                  device half* g16 [[buffer(6)]], device float* db [[buffer(7)]], ONCE_IDS)
+{
+    threadgroup float part[ONCE_MAX];
+    column_once<true, false, true>(rows, cols, cpt, s, grad, y, g16, nullptr, db, part, t, tg);
+}
+kernel void linear_grad_relu_gz_once(ONCE_DIMS, device const float* grad [[buffer(4)]], device const float* y [[buffer(5)]],
+                                     device half* g16 [[buffer(6)]], device float* gz [[buffer(7)]], device float* db [[buffer(8)]],
+                                     ONCE_IDS)
+{
+    threadgroup float part[ONCE_MAX];
+    column_once<true, true, true>(rows, cols, cpt, s, grad, y, g16, gz, db, part, t, tg);
+}
+
+// LayerNorm 的 dγ、dβ 一次做完:dgamma[c] = s_g·Σ dy·x̂,dbeta[c] = s_b·Σ dy,和 layernorm_param_grads 再加一轮逐位相同。
+kernel void layernorm_param_grads_once(constant uint&      rows   [[buffer(0)]],
+                                       constant uint&      cols   [[buffer(1)]],
+                                       constant uint&      cpt    [[buffer(2)]],
+                                       constant float&     s_g    [[buffer(3)]],
+                                       constant float&     s_b    [[buffer(4)]],
+                                       device const float* x      [[buffer(5)]],
+                                       device const float* mean   [[buffer(6)]],
+                                       device const float* rstd   [[buffer(7)]],
+                                       device const float* dy     [[buffer(8)]],
+                                       device float*       dgamma [[buffer(9)]],
+                                       device float*       dbeta  [[buffer(10)]],
+                                       ONCE_IDS)
+{
+    threadgroup float part_g[ONCE_MAX], part_b[ONCE_MAX];
+    uint segments = (rows + SEG - 1) / SEG;
+    uint seg = t / cpt, c = tg * cpt + t % cpt;
+    float acc_g = 0.0f, acc_b = 0.0f;
+    if (seg < segments && c < cols) {
+        uint first = seg * SEG, end = first + SEG;
+        if (end > rows) end = rows;
+        ln_segment_sums(cols, first, end, c, x, mean, rstd, dy, acc_g, acc_b);
+    }
+    part_g[t] = acc_g;
+    part_b[t] = acc_b;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (seg == 0 && c < cols) {
+        float total_g = acc_g, total_b = acc_b;
+        if (segments > 1) {
+            total_g = 0.0f;
+            total_b = 0.0f;
+            for (uint k = 0; k < segments; ++k) {
+                total_g += part_g[k * cpt + t];
+                total_b += part_b[k * cpt + t];
+            }
+        }
+        dgamma[c] = s_g == 1.0f ? total_g : total_g * s_g;
+        dbeta[c] = s_b == 1.0f ? total_b : total_b * s_b;
+    }
+}
+
+// ---------------------------------------------------------------- 几份一起求和(*_x4,第 6 版,layer4_half 的 BATCH_NODE_GRADS)
+//
+// 注意力节点的反向里,形状相同、互不相干的几次按列求和原来各发一次 launch:v、k、q 三个 Linear 的 db(连同转 half 的那一遍),
+// 四个权重 Wo、Wv、Wk、Wq 拆 K 之后各自那次 rows = 8 的相加。*_x4 一次 launch 做最多 4 份:grid 的第三维是第几份
+// (第 w 份用第 w 组的输入、输出、s),count 份以外(grid 第三维多发的)什么都不做。每一份里的线程照上面同名的 kernel
+// (column_sum_scale、linear_grad、linear_grad_once)一字不差地做,所以和分开发逐位相同。不满 4 份时,主机把最后一份的
+// buffer 重复绑在空着的槽上(Metal 要求声明的 buffer 都绑了),count 让它们不被碰到。
+// CUDA 里同样的写法是 kernel 多收几组指针、用 blockIdx.z 挑(这个文件在方言测试的跳过表里,没有逐位对过)。
+
+#define X4_SCALES constant float& s0 [[buffer(3)]], constant float& s1 [[buffer(4)]], constant float& s2 [[buffer(5)]], \
+                  constant float& s3 [[buffer(6)]]
+
+// count 份按列求和的一轮:第 w 份是 column_sum_scale(rows, cols, s_w, in_w, out_w)。
+kernel void column_sum_scale_x4(constant uint& rows [[buffer(0)]], constant uint& cols [[buffer(1)]],
+                                constant uint& count [[buffer(2)]], X4_SCALES,
+                                device const float* in0 [[buffer(7)]], device const float* in1 [[buffer(8)]],
+                                device const float* in2 [[buffer(9)]], device const float* in3 [[buffer(10)]],
+                                device float* out0 [[buffer(11)]], device float* out1 [[buffer(12)]],
+                                device float* out2 [[buffer(13)]], device float* out3 [[buffer(14)]],
+                                uint3 gid [[thread_position_in_grid]])
+{
+    uint w = gid.z;
+    if (w >= count || w >= 4) return;
+    device const float* const ins[4] = {in0, in1, in2, in3};
+    device float* const outs[4] = {out0, out1, out2, out3};
+    const float ss[4] = {s0, s1, s2, s3};
+    column_pass<false, false, false>(rows, cols, ss[w], ins[w], nullptr, nullptr, nullptr, outs[w], gid.x);
+}
+
+// count 个(不带 relu 的)Linear 反向的第一遍:第 w 份是 linear_grad(rows, cols, s_w, grad_w, g16_w, part_w)。
+kernel void linear_grad_x4(constant uint& rows [[buffer(0)]], constant uint& cols [[buffer(1)]],
+                           constant uint& count [[buffer(2)]], X4_SCALES,
+                           device const float* grad0 [[buffer(7)]], device const float* grad1 [[buffer(8)]],
+                           device const float* grad2 [[buffer(9)]], device const float* grad3 [[buffer(10)]],
+                           device half* g0 [[buffer(11)]], device half* g1 [[buffer(12)]],
+                           device half* g2 [[buffer(13)]], device half* g3 [[buffer(14)]],
+                           device float* part0 [[buffer(15)]], device float* part1 [[buffer(16)]],
+                           device float* part2 [[buffer(17)]], device float* part3 [[buffer(18)]],
+                           uint3 gid [[thread_position_in_grid]])
+{
+    uint w = gid.z;
+    if (w >= count || w >= 4) return;
+    device const float* const grads[4] = {grad0, grad1, grad2, grad3};
+    device half* const gs[4] = {g0, g1, g2, g3};
+    device float* const parts[4] = {part0, part1, part2, part3};
+    const float ss[4] = {s0, s1, s2, s3};
+    column_pass<false, false, true>(rows, cols, ss[w], grads[w], nullptr, gs[w], nullptr, parts[w], gid.x);
+}
+
+// 同上,db 的全部求和也在这一次里(linear_grad_once 的 count 份):第 w 份是 linear_grad_once(rows, cols, cpt, s_w, …)。
+// 这里的 return 在 barrier 之前,但整个 threadgroup 的 w 相同(第三维是 threadgroup 的下标),要走一起走,不会只有部分线程到 barrier。
+kernel void linear_grad_once_x4(constant uint& rows [[buffer(0)]], constant uint& cols [[buffer(1)]],
+                                constant uint& count [[buffer(2)]], X4_SCALES, constant uint& cpt [[buffer(7)]],
+                                device const float* grad0 [[buffer(8)]], device const float* grad1 [[buffer(9)]],
+                                device const float* grad2 [[buffer(10)]], device const float* grad3 [[buffer(11)]],
+                                device half* g0 [[buffer(12)]], device half* g1 [[buffer(13)]],
+                                device half* g2 [[buffer(14)]], device half* g3 [[buffer(15)]],
+                                device float* db0 [[buffer(16)]], device float* db1 [[buffer(17)]],
+                                device float* db2 [[buffer(18)]], device float* db3 [[buffer(19)]],
+                                uint t [[thread_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]])
+{
+    threadgroup float part[ONCE_MAX];
+    uint w = tg.z;
+    if (w >= count || w >= 4) return;
+    device const float* const grads[4] = {grad0, grad1, grad2, grad3};
+    device half* const gs[4] = {g0, g1, g2, g3};
+    device float* const dbs[4] = {db0, db1, db2, db3};
+    const float ss[4] = {s0, s1, s2, s3};
+    column_once<false, false, true>(rows, cols, cpt, ss[w], grads[w], nullptr, gs[w], nullptr, dbs[w], part, t, tg.x);
 }
 
 // LayerNorm 反向的 dx,和 layernorm.metal 的 layernorm_backward 是同一套算法、一字不差的写法,逐位相同,多两个开关:

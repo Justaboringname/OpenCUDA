@@ -31,7 +31,7 @@ Apple Silicon 上的开源版 CUDA：在 Apple GPU（Metal）上把 CUDA 技术�
 
 GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/attention.metal`、`layernorm.metal`、`adamw.metal`；第 3 层 `opencuda/layer3_transformer.py`；第 4 层 `opencuda/layer4_transformer.py`；示例 `examples/tiny_gpt.py`；测试 `tests/test_transformer.py`。核心四层的文件没有因为它改动。
 
-混合精度（2026-12-04 加，让训练用上 Metal 4 的 half 矩阵乘）也单独放：第 1 层 `opencuda/layer1_kernels/half.metal`；第 3 层 `opencuda/layer3_half.py`；第 4 层 `opencuda/layer4_half.py`；测试 `tests/test_half.py`。核心文件里只有几行挂钩（`layer4_autograd.py` 的 `matmul`、`backward`、`Tensor._half`、`_records`，`layer4_transformer.py` 的 `bmm` 和 `linear`；`Block`、GPT 的 head 都经 `linear` 调 Linear；第 4 版起 `backward()` 里多了两个提示、`_topological_order` 多了 `repeated` 参数，`layer_norm`、`add_position` 的反向闭包在 half 模式下改走 `layer4_half`；第 5 版起 `backward()` 认 `hints == "always"`，`layer_norm` / `LayerNorm.__call__` 多了 `half_copy` 参数，`Block.attention` 在 half 模式下分派到 `fused_attention`）。
+混合精度（2026-12-04 加，让训练用上 Metal 4 的 half 矩阵乘）也单独放：第 1 层 `opencuda/layer1_kernels/half.metal`；第 3 层 `opencuda/layer3_half.py`；第 4 层 `opencuda/layer4_half.py`；测试 `tests/test_half.py`。核心文件里只有几行挂钩（`layer4_autograd.py` 的 `matmul`、`backward`、`Tensor._half`、`_records`，`layer4_transformer.py` 的 `bmm` 和 `linear`；`Block`、GPT 的 head 都经 `linear` 调 Linear；第 4 版起 `backward()` 里多了两个提示、`_topological_order` 多了 `repeated` 参数，`layer_norm`、`add_position` 的反向闭包在 half 模式下改走 `layer4_half`；第 5 版起 `backward()` 认 `hints == "always"`，`layer_norm` / `LayerNorm.__call__` 多了 `half_copy` 参数，`Block.attention` 在 half 模式下分派到 `fused_attention`；第 6 版起第 2 层的 `launch` 收按值传的结构体、缓存 encoder 的方法，`AdamW.step()` 几个参数一组发（`adamw_multi.metal`），第 3 层缓存 Kernel 对象）。
 
 ## 硬规矩
 
@@ -49,9 +49,11 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
   - 进程退出靠 `atexit` 收尾：没 endEncoding 的 encoder 被释放，Metal 直接 abort 进程（去掉 atexit 实测 exit -6）。
   - encoder 必须是默认的串行类型（改成并发类型，3 个顺序测试失败）；不能用 unretained references 的 command buffer（实测 20 次算错 20 次）。
   - GPU 出错只能报出那一批 kernel 的名字（flush 时写进 label），分不出是哪一个。真让 GPU 出错的端到端路径没测过（有挂机风险），测试里是把状态改报成出错。
-  - `set_isolate_large(True)` 让大 launch 单独占一个 command buffer（不和前面攒着的小 kernel 同在一个）。哪种快看负载，也看 kernel 的组成：CartPole 的反向开了慢 30% 到 45%；小 GPT 第 1 版时 M、L 开了快约 4%，第 4 版（反向合并）之后是 S 274.8 对 275.8、M 92.8 对 90.8、L 11.67 对 11.98，第 5 版（注意力合成一个节点）之后是 S 320.8 对 325.4、M 111.6 对 111.1、L 15.79 对 15.51（前一个数是开）。库默认关；`examples/tiny_gpt.py` 第 4 版起不再打开（整轮做完再定一次）。
+  - `set_isolate_large(True)` 让大 launch 单独占一个 command buffer（不和前面攒着的小 kernel 同在一个）。哪种快看负载，也看 kernel 的组成：CartPole 的反向开了慢 30% 到 45%；小 GPT 第 1 版时 M、L 开了快约 4%，第 4 版（反向合并）之后是 S 274.8 对 275.8、M 92.8 对 90.8、L 11.67 对 11.98，第 5 版（注意力合成一个节点）之后是 S 320.8 对 325.4、M 111.6 对 111.1、L 15.79 对 15.51，第 6 版之后是 S 392.0 对 392.0、M 108.4 对 107.9、L 15.05 对 14.83（前一个数是开）；CartPole 开了仍慢三成（17.0 对 12.75 秒）。库默认关；`examples/tiny_gpt.py` 第 4 版起不再打开（整轮做完再定一次）。
   - command buffer 在 GPU 上怎么排（2026-12-04 在 L 配置上查的，一步 472 个 command buffer）：内核在 GPU 开始跑之前约 3 ms 就全交下去了（`kernelStartTime`），先后是 GPU 那一侧定的；同时在跑的最多 2 个；约四分之三的 command buffer 正好在「更早提交、和它共用某块 buffer、且至少一方声明成可写」的那些全部结束时开始，其中约四成共用的只是 `malloc` 从缓存里拿到的旧 buffer（假依赖）；剩下四分之一开始得更晚，**原因没查明**（不是共用 buffer，也不是按提交顺序）。重叠不总是赚：算力受限的小矩阵乘和带宽受限的 kernel 重叠能省时间，两个带宽受限的重叠基本不省。所以 L 上删掉几次小 launch 就可能让速度变 ±5%（第 4 版里 `FOLD_UNSCALE`、`REUSE_HALF` 在 L 上开了反而慢 5.5%，就是这个）。缓存改成先进先出（拿最早还回来的那块，假依赖少）试过，三个配置都在 2% 以内，没采用。**教训：L 上 5% 以内的差别先怀疑调度，别急着归因到改动本身；判断一处合并值不值得，同时看每步绑定字节和 kernel 级的时间。**
-  - `LAUNCH_BATCH`、`FLUSH_BYTES`、`ISOLATE_LARGE` 都是按三个 GPT 配置和 CartPole 调的，kernel 的组成变了（做了融合之类）要重量。第 4、5 版之后 launch 的组成变了很多（L 每步 798 → 590 → 433 次），这三个还没重新调。
+  - `LAUNCH_BATCH`、`FLUSH_BYTES`、`ISOLATE_LARGE` 都是按三个 GPT 配置和 CartPole 调的，kernel 的组成变了（做了融合之类）要重量。第 6 版之后重量过（子 agent 量的，S / M / L 步/秒、CartPole 秒；当时有后台 GPU 负载，只能横向比）：默认（16 次、16 MB、不分开）393.9 / 104.8 / 14.59、12.75；攒 32 次 374.2 / 106.2 / 14.74、12.75；攒 64 次 336.4 / 106.1 / 14.71、12.91；`FLUSH_BYTES` 8 MB 375.0 / 105.8 / 14.63，32 MB 394.3 / 107.0 / 14.46，64 MB 395.3 / 104.3 / 14.46、12.57。S 现在受 GPU 限制，GPU 要等主机录完第一批才开工，一批攒得越多开工越晚，所以攒 32、64 次反而慢（第 4 版时攒 32 次还快 6%，结论反过来了）；M、L 的差别在噪声里。三个都没改。
+- 按值传的结构体（第 6 版）：kernel 里的 `constant S& s`（kernel 不写）在 `launch` 里收一个 C 连续的 float32 / int32 / uint32 numpy 数组，字节数必须正好等于反射给的结构体大小，`setBytes` 当场整块抄进 command buffer（录完再改数组不影响已录的）；只收不到 4 KB 的（Metal 文档："This method only works for data smaller than 4 kilobytes that doesn't persist."）。结构体的布局由调用方排，改 `adamw_multi.metal` 的 `AdamWGroup` 要和 `layer3_transformer.adamw_multi_step` 一起改。
+- encoder 的四个方法（设 pipeline、`setBuffer`、`setBytes`、dispatch）在 `_begin` 时取好放在 `_encode` 里（第 6 版，省 PyObjC 每次取方法的开销），`flush()` 里和 `_encoder` 一起清掉。以后新增任何结束 encoder 的路径，必须同时清 `_encode`：不清的话后面的 launch 会往已经 endEncoding 的 encoder 上录命令，进程可能直接 abort（这条改坏测试没敢跑）。`_dim3` 对两个、三个 Python int 的 tuple 有快路，别的输入走原来的检查。
 - 「后一个 kernel 读到前一个写完的结果」靠 hazard tracking：buffer 必须直接从 device 建（默认 tracked），`setBuffer` 的 offset 恒为 0。所以一个 Tensor 独占一块 buffer，不切子块；改用 heap 或 untracked 资源会让顺序保证消失。
 - `Launch.elapsed_ms()` 测的是这次 launch 所在的整个 command buffer（攒批时是整批），含额外开销，独立的 command buffer 还可能重叠。要量单次 launch 或看重叠，先 `set_launch_batch(1)`（bench 和 saxpy、mandelbrot 示例就是这样）。画性能阶梯要多次迭代取平均。
 - 编译选项是 safe 加精确版数学函数（向 nvcc 默认看齐）。MLX 0.29.3 也关了 fast math（预编译 kernel 用 `-fno-fast-math`，运行时编译用 `setFastMathEnabled(false)`），只有 softmax 等少数 kernel 显式调用 `fast::exp`；MPS 是闭源预编译库，用什么浮点选项查不到。
@@ -133,7 +135,7 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 - 单条序列的生成受发射次数限制，half 反而慢（2000 个字符 6.7 秒，naive 4.5 秒，mpp 4.4 秒），所以 `tiny_gpt.py` 的 `generate()` 固定用 `naive`，不看 `--matmul`；读回权重生成的文字仍和训练完直接生成的逐字节相同。
 - 拆 K（2026-12-04）：只有一组（n = 1）的 dW = Aᵀ·dC，K 能被 `SPLIT_K`（8）整除、输出不超过 `SPLIT_MAX_BLOCKS`（48）个 64×64 的块时，拆成 8 段当一批算，再用 `column_sum`（rows = 8）加起来；注意力的 bmm 不拆。求和顺序变了，和不拆的不逐位相同（仍在 γ_K 界里）。上限的依据是连发 40 次量「拆 ÷ 不拆」的时间：K = 16384 时 4 块 0.18、36 块 0.57、64 块 0.75、96 到 144 块 0.96 到 1.09；K = 4096 时 36 块 0.63、64 块 1.07、96 块以上 1.10 到 1.22。L 配置端到端上拆不拆基本持平（它的 dW 本来就和别的 command buffer 重叠着跑），收益在 S、M（M 只开融合 63.7、再加拆 K 73.6 步/秒）。
 - Linear 的 epilogue（2026-12-04）：half 模式下 GPT 的每个 Linear 一次 launch（`half.metal` 的 `linear_half[_bias][_res][_relu][_h16]`，16 个 kernel）：`matmul2d` 的结果留在 `cooperative_tensor` 里，在寄存器里加 bias、加残差、过 relu 再写出，fc 顺手写出 half 副本（挂在结果的 `_half` 上）。和分开做**逐位相同**（`layer4_half.FUSE_EPILOGUE = False` 回到分开做，测试拿它对比）。要守的几条：relu 在残差之后（这样 y > 0 当且仅当 relu 的输入 > 0，反向才能拿输出当掩码，NaN 也一致）；`no_grad()` 里不写、不挂 half 副本；融合节点的 parents 顺序是 (residual, x, W, b)，和原来 `add(x, f(x))` 的遍历顺序一致，梯度累加顺序才不变；`cooperative_tensor` 的坑（`get_mask` 实际叫 `is_valid_element`，`get_multidimensional_index(i)` 的 [0] 是列、[1] 是行，`#pragma unroll full` 编不过）写在 kernel 注释里；run() 之前的清零去掉结果也不变（run 是覆盖写），仍保留。词嵌入（one-hot 乘表再加位置表）和 `layer4_nn.Linear`（MNIST、强化学习不用 half）没融合。
-- 跑 shader 校验要 `MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1`，pytest 还要加 `--capture=sys`，不然校验层的 stderr 被吞掉，违例显示成 0 条（2026-12-04 去掉 epilogue 的越界守卫，加了才看到 4,679 条 Invalid load）。
+- 跑 shader 校验要 `MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1`，pytest 还要加 `--capture=sys`，不然校验层的 stderr 被吞掉，违例显示成 0 条（2026-12-04 去掉 epilogue 的越界守卫，加了才看到 4,679 条 Invalid load）。校验下 `tests/test_transformer.py::test_gpt_training_does_not_leak` 偶发失败（第 6 版验收时 4 次里 1 次，多占 3.9 MB；单独跑和重跑都过，已提交的上一版同样的跑法 3 次都过）：是校验层自己分配内存，和强化学习那条说的是同一件事。
 - 反向少搬字节（第 4 版，2026-12-04）：`layer4_half` 里六个开关，默认全开，每个都能单独关、关掉就是原来的做法，**开不开逐位相同**（kernel 级和整个 GPT 训练 200 步都逐位比过）。`FUSE_GRAD`：Linear 反向的第一遍一个 kernel（`linear_grad*`：relu 掩码、转 half、db 的第一轮）；`FOLD_UNSCALE`：1/S 乘在求和的最后一轮；`REUSE_HALF`：反向用前向转好的 half 副本；`FUSE_LN_GRAD`：LayerNorm 反向不写 dy·x̂，`layernorm_param_grads` 现算 dγ、dβ 的第一轮；`FAST_COLSUM`：`column_sum_scale` 每次先读 16 行再按原顺序加；`ABSORB_ADD`：残差汇合处的梯度相加并进 `layernorm_backward_dx_res`、`matmul_half_nt_res`。要守的几条：
   - 按列求和的分段（每段 256 行）和加法顺序不能动，和 `bias.metal` 的 `column_sum` 一样才逐位相同；1/S **只能乘在最后一轮**（乘在前几轮，部分和掉进 float 的非规格化区时差在末位，测试用 ±2¹¹⁴ 钉住）。
   - kernel 里「乘完再加」要拆成两句（`float p = d * xhat; acc += p;`），写在一句里编译器会合成 FMA，少舍入一次，结果就不逐位相同了（改坏测试抓到过两处）。
@@ -152,7 +154,14 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
   - 没改动的 kernel 在 L 上的独占时间也变了（`column_sum_scale` 0.57 → 2.80 ms，`layernorm_backward_dx_res` 3.64 → 4.13），并集时间是降的，**原因不知道**。
   - `cublasGemmBatchedEx` 的文档正文没核到（README 和注释里照实写了「目录里有，正文没核」）；「指针指到子矩阵起点、lda = C」是从 `cublasSgemmBatched` 的定义推出来的，不是原话。
   - 改坏测试写了 41 处、跑了 40 处（没跑的那处会往空指针写，有挂机风险）：38 处被抓到（其中 2 处是补了 h 又是权重、只有 k 要梯度、只有 q 要梯度三种接法之后才抓到），2 处结果上等价（`attention_softmax` 的 `bid.x` 守卫：多发的块写一样的值；`factor()` 不看已有梯度：按协议不会发生）。
-- 还能接着做、没做的：half 模式下 LayerNorm 的 float y 写了没人读（ln1、ln2、ln_f，L 每步约 0.33 GB），要省得允许「只有 half 副本的结果」；dW 的 `matmul_half_tn` 仍是 L 最大的一项（38 次、13.3 ms、21%），q、k、v 三个 dW 共用 h16，可以合成一批；`attention_softmax` 在 T 短时的效率；S 每步还有 54 次 `column_sum_scale`、54 次 adamw，两轮求和可以合成一次 launch；`LAUNCH_BATCH` 取 32 在第 4 版时 S 271 → 287（M、L 持平，CartPole 没量，所以没改；第 5 版之后没重量）；`bias.metal` 的 `column_sum`（非 half 路径）也能改成一次读 16 行。README 和这里写的「混合精度部分约 270 行」已经不对（三个文件现在 410 + 461 + 972 行，整个 `opencuda/` 约 5,940 行），整轮做完一起改。
+- 少发 launch（第 6 版，2026-12-04）：目标是 S（受发射次数限制）。三个开关加一组没有开关的主机端重构，**都和改动前逐位相同**（S、M 200 步、L 40 步的 loss 和全部参数，全开、全关各比过；主会话用自己的脚本重比了全开）。`layer4_half.COLSUM_ONE_LAUNCH`：按列求和的后几轮并进第一轮那次 launch（`half.metal` 的 `*_once`：一个 threadgroup 管若干列的全部段，部分和放 threadgroup 内存，barrier 之后由管第 0 段的线程按段号从小到大加，1/S 只乘在最后）；`layer4_transformer.FUSE_ADAMW`（见 GPT 一节）；`layer4_half.BATCH_NODE_GRADS`：注意力节点反向里 v、k、q 三个 Linear 的第一遍一次 launch（`linear_grad_x4` / `linear_grad_once_x4`），四个权重拆 K 之后的相加一次 launch（`column_sum_scale_x4`）。没有开关的：第 2 层缓存 encoder 的方法、`_dim3` 快路，第 3 层缓存 Kernel 对象和分组方案。要守的几条：
+  - `*_once` 只在段数 2 到 16（不超过 4096 行）时启用（`layer3_half.ONCE_SEGMENT_LIMIT = 16`，只管快慢）：64 段（L）时一组至多 16 列，宽的反而慢（16384 × 1536 的 `linear_grad_relu` 两轮 728.8 µs、一次做完 777.9 µs）；32 段（M）时端到端 105.8 → 104.5。所以 M、L 照旧两轮，只有 S 每步少 33 次。**段数超过 256 必须退回**：旧做法那时要三轮，加法顺序不同，这是逐位相同的硬上限。barrier 之前不能有按线程分叉的 return。
+  - `BATCH_NODE_GRADS` 只在 Wq、bq、Wk、bk、Wv、bv、Wo 这 7 个参数都要梯度、各只当一个角色时合并，否则退回逐个做（交出梯度的先后变了，各当一个角色时才不影响任何 Tensor 收到的梯度）。收益只有 S +1% 左右；代价是 L 峰值显存约多 50 MB（估的，没实测）。
+  - 各项的收益（S，步/秒，子 agent 量的）：改动前 321.7（232 次 launch）；只有主机端重构 367.9（+14.4%）；再加 `COLSUM_ONE_LAUNCH` 379.8（199 次）；或再加 `FUSE_ADAMW` 391.0（186 次）；或再加 `BATCH_NODE_GRADS` 375.0（211 次）；全开 392.2（138 次）。M、L 各组合都在噪声里（本来就受 GPU 限制）。
+  - **S 现在受 GPU 限制**：一步 2.54 ms 里 GPU 从 0.26 ms 一直忙到 2.42 ms（主机 1.82 ms 就录完了），GPU 结束到主机醒来约 100 µs 省不掉。所以再减 launch、再省主机时间对 S 也基本没用了，接下来要减的是 GPU 时间。
+  - 没查明的：整步少发 94 次 dispatch，GPU 忙几乎没降（S 的并集 2.21 → 2.14 ms），和微基准（同一个 command buffer 里连发极小的 kernel，每次 3.7 µs）对不上。别拿「每次 dispatch 3 到 4 µs」估收益。
+  - 改坏测试 25 处：跑了 24 处，抓到 23 处，1 处是等价改法（只有 1 段时从 0 再加一遍：部分和不可能是 -0），1 处没跑（flush 后不清 `_encode`，有 abort 风险）。
+- 还能接着做、没做的：`layernorm_forward_h16`、`layernorm_backward_dx_res` 都是一个线程管一行、顺着列读，读不连续（S 合计 0.40 ms、L 约 6.8 ms），可以借 `FUSE_SCORES` 的办法（先合并读进 threadgroup 内存，再按原顺序加）保持逐位相同；half 模式下 LayerNorm 的 float y 写了没人读（ln1、ln2、ln_f，L 每步约 0.33 GB），要省得允许「只有 half 副本的结果」；dW 的 `matmul_half_tn` 仍是 L 最大的一项（38 次、13.3 ms、21%），q、k、v 三个 dW 共用 h16，可以合成一批；`attention_softmax` 在 T 短时的效率；`bias.metal` 的 `column_sum`（非 half 路径）也能改成一次读 16 行。README 和这里写的「混合精度部分约 270 行」已经不对（三个文件现在 1,177 + 546 + 513 行，整个 `opencuda/` 约 6,530 行），整轮做完一起改。
 
 ## CUDA 方言垫片的已知约束（改设计前先看）
 
@@ -174,7 +183,7 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 - 嵌入没有新 kernel：词嵌入是 one-hot 乘表（one-hot 在主机上建，每次前向多一个同步点），位置嵌入复用 `add_bias`。位置表只有序列长度等于 context 时能求梯度。
 - `bmm` 的转置用步长表示（行步长、列步长），不搬数据。`causal_softmax` 用 `r % cols` 定位，前提是打分矩阵是方阵；被遮住的格子写精确的 0，所以反向里的掩码判断其实是多余的。
 - LayerNorm：ε 写死 1e-5；方差分两遍算（一遍公式的误差大两个数量级）；dγ、dβ 不在 kernel 里累加，交给 `column_sum`，所以没有数据竞争。
-- AdamW 照 `torch.optim.AdamW` 的公式；weight decay 作用在全部参数上（含 LayerNorm 和 bias，nanoGPT 不这样）；每个参数各记步数；step 之后 `.grad` 设成 None。
+- AdamW 照 `torch.optim.AdamW` 的公式；weight decay 作用在全部参数上（含 LayerNorm 和 bias，nanoGPT 不这样）；每个参数各记步数；step 之后 `.grad` 设成 None。第 6 版起默认一次 launch 更新最多 7 个参数（`layer4_transformer.FUSE_ADAMW`、`adamw_multi.metal`，7 × 4 块 buffer 加 1 个结构体共 29 个槽，上限 31），和每个参数一次**逐位相同**：kernel 里那五句必须照抄 `adamw.metal`（改坏测试证实拆成两句就不逐位相同）；不满 7 个时空槽重复绑最后一个参数的 buffer；同一块 buffer 在一组里又读又写（两个 Tensor 共用一块 buffer）时拆成两次 launch 保住先后。S 54 → 8 次，M 70 → 10，L 102 → 15。
 - key 那个 Linear 的 bias 梯度在数学上恒为 0，整个 GPT 的对拍测试对它单独处理。
 - 测试的规矩：第 3 层的函数要用超过一个 block 的尺寸测（`test_layer3_grids_cover_every_row`），否则 grid 算错测不出来；泄漏测试要包含「建图但不 backward」的情况，否则反向闭包的引用环测不出来（核心课 `test_autograd` 的泄漏测试有同样的盲点，还没补）。
 - 方言测试的登记：所有尺寸之积决定 buffer 长度，uint 标量不能取 0；新的 float 标量名要登记进 `FLOATS`；一维 kernel 的集合被 `test_one_d_kernels_also_run_with_block_96` 钉住；同一个 .metal 里的 `dim3 x(...);` 会被所有 kernel 共用，新文件的 grid 写在 `<<<>>>` 里。
@@ -217,6 +226,7 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 | 3 | 218.0 | 73.6 | 10.68 | 12.3 秒 | 1,115 | half 路径：权重梯度拆 K（8 段，输出 ≤ 48 块才拆）；Linear 的 epilogue（bias、残差、relu 并进矩阵乘，fc 顺手写 half 副本）。同一进程里的改动前是 174.5 / 58.8 / 9.65 |
 | 4 | 275.8 | 90.8 | 11.98 | 12.4 秒 | 1,267 | half 路径的反向少搬字节：六处合并（见混合精度一节），和改动前逐位相同，三个示例和两条真实语料的输出逐字不变；GPT 示例不再打开 `set_isolate_large`（开着是 274.8 / 92.8 / 11.67）。同一进程里的改动前是 217.7 / 73.0 / 10.84 |
 | 5 | 325.4 | 111.1 | 15.51 | 12.3 秒 | 1,407 | half 路径的注意力合成一个节点：不拆头并头、打分并进 softmax、LayerNorm 顺手写 half 副本（见混合精度一节），和改动前逐位相同，三个示例和两条真实语料的输出逐字不变（开着 isolate 是 320.8 / 111.6 / 15.79）。同一进程里的改动前是 274.5 / 90.5 / 11.93 |
+| 6 | 392.0 | 107.9 | 14.83 | 12.9 秒 | 1,632 | 少发 launch（S 每步 232 → 138 次）：按列求和一次 launch 做完、AdamW 7 个参数一组、注意力节点反向的几处合并、主机端每次 launch 的开销（见混合精度一节），和改动前逐位相同，示例输出逐字不变。同一进程里的改动前是 331.6 / 107.1 / 14.92：M、L 持平；这一晚后段机器整体比量第 5 版时慢 3% 到 4%（同一份第 5 版代码 111.1 → 107.1、15.51 → 14.92，原因没查，子 agent 看到后台 GPU 占用 6% 到 43%），所以这一行别和上一行直接比 |
 
 第 1 版的其他数字：mpp 后端 S 87.2 → 108.4，M、L 不变（28.1、3.65）；生成 2000 个字符 4.8 → 2.6 秒；MNIST 训练 0.8 → 0.5 秒；小 kernel 每次 launch 的主机开销 19.5 → 5.05 µs。攒不攒不改变任何数值：三个示例和 9 个速度配置的输出，改动前、n = 1、n = 16 逐字相同。
 
@@ -235,13 +245,15 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 9. 激活改用 half 存：估 L 到 15 到 20，大改。第 5 版做了注意力里面的那部分（q、k、v、P·V、dO、dS 只存 half），L 到了 15.5；剩下的是块与块之间的激活（残差流、LayerNorm 的输出、MLP 的输出）。
 10. CartPole 用 half：原型（half + 拆 K + 攒批）一次更新 144 ms，mpp 是约 200 ms；要先验证两百万行上的梯度下溢。
 
-**试过、判断不值得做的：** 换 tile 形状或 SIMD-group 数（只有 K = 1536 的形状快 20% 到 25%，折合 L 1.4%）；column_sum 一次发射（大形状慢 2.5 到 2.9 倍）；并发 encoder 加 barrier（不比串行快）；按在途个数自适应提交；一次攒 64 或 256 次；改分配器（预热后新分配为 0）；词嵌入改查表；AdamW 合成一次发射；untracked 资源。
+**试过、判断不值得做的：** 换 tile 形状或 SIMD-group 数（只有 K = 1536 的形状快 20% 到 25%，折合 L 1.4%）；column_sum 一次发射（大形状慢 2.5 到 2.9 倍）；并发 encoder 加 barrier（不比串行快）；按在途个数自适应提交；一次攒 64 或 256 次；改分配器（预热后新分配为 0）；词嵌入改查表；untracked 资源。（「AdamW 合成一次发射」原来也在这里，那是起点版本上的结论；第 6 版 S 受发射次数限制时重做了，7 个参数一组，S 单项 +6%。）
 
 第 3 版之后每步绑定字节 S 1.13、M 5.00、L 29.2 GB（起点 1.31 / 5.74 / 34.07），launch 次数 426 / 554 / 798。真实语料（half）：默认配置 3000 步 13.8 秒、验证 loss 1.2193（起点 37.7 秒、1.2206）；128 / 192 / 6 / 4 的 6000 步 81.7 秒、1.1285（起点 113.3 秒、1.1292）。
 
 第 4 版之后：每步绑定 S 0.949、M 4.279、L 24.95 GB，launch 311 / 404 / 590，GPU 忙 2.55 / 10.4 / 82.6 ms（S 又回到主机受限）。真实语料：默认配置 3000 步 11.2 秒、1.2193；128 / 192 / 6 / 4 的 6000 步 66.4 秒、1.1285（开着 isolate 时 65.0 秒）。L 的 GPU 时间（84 ms，独占归因）：dW 的矩阵乘 `matmul_half_tn` 23%，`float_to_half` 12%（95 次里 82 次在前向），`matmul_half_nt` 11%，`permute0213` 7%，Linear 前向三种 14%，softmax 前后向 7%，LayerNorm 前后向 9%。下一步是注意力那条路（permute、转 half、softmax）。
 
 第 5 版之后：每步绑定 S 0.651、M 2.737、L 15.72 GB，launch 232 / 299 / 433，GPU 忙 2.31 / 8.41 / 63.4 ms（GPU 忙是子 agent 量的）。真实语料：默认配置 3000 步 9.2 秒（每秒 325.8 步）、1.2193；128 / 192 / 6 / 4 的 6000 步 54.1 秒（每秒 110.9 步）、1.1285。L 的 GPU 时间（63.9 ms，独占归因，子 agent 量的）：`matmul_half_tn` 13.3 ms（21%），`matmul_half_nt` 4.5，`attention_softmax` 4.5，`attention_softmax_backward` 3.6，`column_sum_scale` 2.8，`layernorm_forward_h16` 2.7，`attention_tn` 2.5，`matmul_half_nt_sum3` 2.2，`linear_half_bias_h16only_x3` 2.2，`float_to_half` 1.8（95 次 → 16 次），`permute0213` 没有了。L 现在是 15.5 步/秒，nanoGPT 同等大小在 A100 上 ≥ 28，差距从起点的约 3 倍缩到约 1.8 倍（A100 那个数是下限）。
+
+第 6 版之后：每步 launch 138 / 211 / 304，绑定字节不变。真实语料：默认配置 3000 步 7.7 秒（每秒 390.1 步）、1.2193；128 / 192 / 6 / 4 的 6000 步 55.6 秒（每秒 107.8 步，机器比量第 5 版时慢，见表里的说明）、1.1285。MNIST 训练 0.5 秒不变。
 
 **README 的速度数字**迭代期间不逐版更新（机制描述每版跟着改）：整轮做完统一重跑真实语料的 3000 / 6000 步、CartPole、MNIST、bench，再改两份 README。
 

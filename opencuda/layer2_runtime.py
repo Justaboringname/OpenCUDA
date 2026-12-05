@@ -26,6 +26,12 @@ CUDA 主机端的四件事 —— cudaMalloc 申请显存、cudaMemcpy 搬数据
   (每次 launch 一个 command buffer 时同样的顺序就不会)。所以默认取不分开。
   examples/tiny_gpt.py 原先自己打开,2026-12-04 反向做了几处合并(layer4_half 的「反向少搬字节」)之后去掉了:同样三个配置
   不分开 271.1 / 91.0 / 11.97,分开 270.2 / 91.1 / 11.67。kernel 的组成一变,哪种快就可能跟着变。
+  第 6 版(少发 launch)之后三个旋钮又量了一遍(同一进程轮着量,各 5 轮的中位数;S / M / L 是步/秒,CartPole 是示例默认配置
+  60 次更新的训练秒数):现在的默认(16 次一交、16 MB、不分开)393.9 / 104.8 / 14.59、12.75 秒;攒 32 次 374.2 / 106.2 / 14.74、
+  12.75 秒;攒 64 次 336.4 / 106.1 / 14.71、12.91 秒;分开 391.9 / 106.9 / 14.69、17.04 秒;FLUSH_BYTES 取 8 MB 375.0 / 105.8 /
+  14.63、取 32 MB 394.3 / 107.0 / 14.46、取 64 MB 395.3 / 104.3 / 14.46、12.57 秒(4 MB 时 CartPole 13.37 秒)。最小的配置现在
+  受 GPU 限制,而 GPU 要等主机录完第一批才开工,一批攒得越多开工越晚,所以攒 32、64 次反而慢;M、L 的差别在 2% 以内,
+  轮与轮之间本来就差这么多;分开在 CartPole 上慢三成。所以都没改。
   同一天查到的几件事(小 GPT 的大配置,一步 472 个 command buffer):内核在 GPU 开始跑之前约 3 ms 就把 command buffer
   交下去了(kernelStartTime),先后是 GPU 那一侧排的;同时在跑的最多 2 个(3 个的时间不到 1%);约四分之三的 command buffer
   正好在「更早提交、和它共用某块 buffer、且至少一方把它声明成可写」的那些全部结束时开始,其中约四成共用的是 malloc 从缓存里
@@ -353,6 +359,8 @@ FLUSH_BYTES = 16 << 20   # 一次 launch 绑的 DeviceBuffer 合计不少于这�
 ISOLATE_LARGE = False    # 上面这种大 launch 要不要单独占一个 command buffer;改它用 set_isolate_large()
 _open = None      # 开着的 command buffer:已经录了 launch、还没 commit。没有时是 None
 _encoder = None   # _open 的 compute encoder(默认的串行类型),还没 endEncoding
+_encode = None    # _encoder 的四个方法(设 pipeline、setBuffer、setBytes、dispatch),_begin 时取好一次:PyObjC 每次取方法
+                  # 约 0.1 µs,一次 launch 要取好几次(第 6 版,主机端开销)。和 _encoder 同生同灭
 _names = []       # 录进 _open 的 kernel 名字,一次 launch 一个;flush 时写进 command buffer 的 label
 
 
@@ -369,12 +377,16 @@ class Kernel:
             raise CompileError(f"{name}:launch 只支持 [[buffer(i)]] 参数,{others} 不是。"
                                "共享内存请在 kernel 函数体里声明 threadgroup 数组(见 reduce_sum.metal)。")
         found = sorted((int(b.index()), str(b.name()), int(b.bufferDataType()),
-                        int(b.access()) != _metal.BINDING_ACCESS_READ_ONLY) for b in bindings)
+                        int(b.access()) != _metal.BINDING_ACCESS_READ_ONLY, int(b.bufferDataSize())) for b in bindings)
         indices = [b[0] for b in found]
         if indices != list(range(len(found))):
             raise CompileError(f"{name}:[[buffer(i)]] 要从 0 开始连续编号,launch 的第 i 个参数"
                                f"绑到 buffer(i)。现在是 {indices}")
-        self.params = [(pname, dtype, writable) for _, pname, dtype, writable in found]
+        self.params = [(pname, dtype, writable) for _, pname, dtype, writable, _ in found]
+        # 按值传的结构体参数(constant S& s,kernel 不写):槽位 → 结构体的字节数。launch 收一个正好这么大的 numpy 数组,
+        # 用 setBytes 当场抄进 command buffer(见 launch)。
+        self._structs = {i: size for i, _, dtype, writable, size in found
+                         if dtype == _metal.DATA_TYPE_STRUCT and not writable}
         # 标量参数的暂存区,每个槽位 4 个字节,跟着 kernel 走。launch 把标量写进自己那一格,setBytes 当场把这 4 个字节
         # 抄进 command buffer,所以下一次 launch 马上可以覆盖。_kinds[i] 是第 i 个参数直接收的 numpy 标量类型:
         # kernel 会写的槽位、元素不是 float / int / uint 的槽位是 None,只收 DeviceBuffer。
@@ -393,7 +405,8 @@ class Kernel:
 
         第 i 个参数绑到 [[buffer(i)]]:DeviceBuffer 用 setBuffer 传指针;np.float32 / np.int32 /
         np.uint32 标量写进这个 kernel 的暂存区,再用 setBytes 把这 4 个字节抄进 command buffer,
-        就像 CUDA 把参数按值打包。
+        就像 CUDA 把参数按值打包。按值传的结构体(kernel 里是 constant S& s)收一个字节数和结构体一样的 numpy 数组,
+        同样 setBytes 整块抄进去(不到 4 KB,见 _struct_bytes;CUDA 里是 __global__ 函数按值收一个 struct)。
         反射分不出 constant uint& n 和 device const float* x,标量和指针传错位置只能查出一部分
         (类型不符、kernel 会写的槽位传了标量),和 CUDA 一样要自己对准。
 
@@ -414,8 +427,8 @@ class Kernel:
             names = ", ".join(param[0] for param in params)
             raise TypeError(f"{self.name} 声明了 {len(params)} 个参数({names}),launch 传了 {len(args)} 个")
         # 1. 检查参数,一个命令都不录。标量写进暂存区(只是主机内存,失败了也无妨);buffers[i] 是要 setBuffer 的
-        #    MTLBuffer,标量的槽位是 None。
-        buffers, nbytes = [], 0
+        #    MTLBuffer,标量的槽位是 None。按值传的结构体记进 inline,录的时候整块 setBytes。
+        buffers, nbytes, inline = [], 0, None
         for index, arg in enumerate(args):
             if type(arg) is DeviceBuffer:
                 mtl = arg._mtl
@@ -428,6 +441,9 @@ class Kernel:
             elif isinstance(arg, DeviceBuffer):   # 子类走慢一点的路
                 mtl = arg._alive()
                 nbytes += arg.nbytes
+            elif index in self._structs:
+                inline = (inline or []) + [(index, self._struct_bytes(arg, index))]
+                mtl = None
             else:
                 _reject_scalar(arg, *params[index])
             buffers.append(mtl)
@@ -438,19 +454,44 @@ class Kernel:
         # 3. 录进开着的 command buffer,没有就开一个。
         if _encoder is None:
             _begin()
-        encoder, base = _encoder, self._scratch_address
-        encoder.setComputePipelineState_(self._pipeline)
+        set_pipeline, set_buffer, set_bytes, dispatch = _encode
+        base = self._scratch_address
+        set_pipeline(self._pipeline)
         for index, mtl in enumerate(buffers):
             if mtl is not None:
-                encoder.setBuffer_offset_atIndex_(mtl, 0, index)
+                set_buffer(mtl, 0, index)
             else:
-                encoder.setBytes_length_atIndex_(base + 4 * index, 4, index)
-        encoder.dispatchThreadgroups_threadsPerThreadgroup_(grid, block)
+                set_bytes(base + 4 * index, 4, index)
+        if inline:   # 按值传的结构体:整块抄进 command buffer(上面那 4 个字节被这里盖掉)
+            for index, array in inline:
+                set_bytes(_metal.address_of(array), array.nbytes, index)
+        dispatch(grid, block)
         launch = Launch(_open)
         _names.append(self.name)
         if big or len(_names) >= LAUNCH_BATCH:
             flush()
         return launch
+
+    def _struct_bytes(self, arg, index):
+        """第 index 个参数是按值传的结构体(kernel 里是 constant S& s):收一个 C 连续的 float32 / int32 / uint32 numpy 数组,
+        字节数必须正好等于结构体的大小(反射给的),内容由调用方按结构体的布局排好。返回这个数组,launch 录的时候用
+        setBytes 当场把它整块抄进 command buffer,之后调用方可以随便改它。
+        对应 CUDA 里 __global__ 函数按值收一个 struct:参数经常量内存传到设备上,CUDA Programming Guide 5.3:
+        "Function parameters are passed to the device via constant memory and their total size is limited to 32,764 bytes."
+        Metal 这边 setBytes 的文档:"This method only works for data smaller than 4 kilobytes that doesn't persist.",
+        所以结构体不到 4096 字节才收。"""
+        pname, size = self.params[index][0], self._structs[index]
+        if not isinstance(arg, np.ndarray):
+            raise TypeError(f"参数 {pname}(kernel 里是按值传的结构体,{size} 字节)要一个 numpy 数组,"
+                            f"收到 {type(arg).__name__}")
+        if arg.dtype not in (np.float32, np.int32, np.uint32) or not arg.flags.c_contiguous:
+            raise TypeError(f"参数 {pname}(结构体)要 C 连续的 float32 / int32 / uint32 数组,收到 {arg.dtype}"
+                            f"{'' if arg.flags.c_contiguous else '、不连续'}的数组")
+        if arg.nbytes != size:
+            raise ValueError(f"参数 {pname} 是 {size} 字节的结构体,收到的数组有 {arg.nbytes} 字节")
+        if size >= 4096:
+            raise ValueError(f"参数 {pname} 的结构体有 {size} 字节,setBytes 只收不到 4 KB 的数据,请改用 DeviceBuffer")
+        return arg
 
 
 def _reject_scalar(arg, pname, want, writable):
@@ -475,7 +516,18 @@ def _reject_scalar(arg, pname, want, writable):
 
 def _dim3(value, what):
     """int 或 1~3 个 int 的 tuple → (x, y, z),缺的维补 1,和 CUDA 的 dim3 一样。
-    上限 2^32:MSL 里 [[threadgroup_position_in_grid]] 这些下标是 32 位 uint。"""
+    上限 2^32:MSL 里 [[threadgroup_position_in_grid]] 这些下标是 32 位 uint。
+    两个、三个 Python int 的 tuple(第 3 层的矩阵乘都这样发)先走一条快路;别的(含不合法的)走下面的通用检查,报错原样。"""
+    if type(value) is tuple:
+        if len(value) == 3:
+            x, y, z = value
+            if type(x) is int and type(y) is int and type(z) is int and \
+                    0 < x < _DIM_LIMIT and 0 < y < _DIM_LIMIT and 0 < z < _DIM_LIMIT:
+                return value
+        elif len(value) == 2:
+            x, y = value
+            if type(x) is int and type(y) is int and 0 < x < _DIM_LIMIT and 0 < y < _DIM_LIMIT:
+                return (x, y, 1)
     dims = list(value) if isinstance(value, (tuple, list)) else [value]
     if not (1 <= len(dims) <= 3 and all(isinstance(d, (int, np.integer)) and 1 <= d < _DIM_LIMIT for d in dims)):
         raise ValueError(f"{what} 要是 1 到 2^32-1 的整数,或最多 3 个这样的整数组成的 tuple,收到 {value!r}。"
@@ -486,11 +538,13 @@ def _dim3(value, what):
 def _begin():
     """开一个新的 command buffer 和它的 compute encoder(默认的串行类型:dispatch 按录入顺序一个接一个执行)。
     queue 里没结束的 command buffer 已有 64 个时,commandBuffer() 在这里阻塞,等 GPU 做完一个。"""
-    global _open, _encoder
+    global _open, _encoder, _encode
     with _metal.autorelease_pool():
         command_buffer = _queue.commandBuffer()
-        _encoder = command_buffer.computeCommandEncoder()
-        _open = command_buffer
+        encoder = command_buffer.computeCommandEncoder()
+        _encode = (encoder.setComputePipelineState_, encoder.setBuffer_offset_atIndex_, encoder.setBytes_length_atIndex_,
+                   encoder.dispatchThreadgroups_threadsPerThreadgroup_)
+        _encoder, _open = encoder, command_buffer
 
 
 def flush():
@@ -501,11 +555,11 @@ def flush():
     memcpy_*、view()、to_device、to_host)和 Launch.gpu_times() 也会先调它。想让 GPU 早点开始算(比如主机接下来要忙一阵、
     暂时不读结果)可以手动调。CUDA 的公开 API 里查不到对应的调用(见模块说明的「攒着再交」)。
     """
-    global _open, _encoder
+    global _open, _encoder, _encode
     if _encoder is None:
         return
     command_buffer, encoder, label = _open, _encoder, ", ".join(_names)
-    _open = _encoder = None
+    _open = _encoder = _encode = None
     _names.clear()
     with _metal.autorelease_pool():
         encoder.endEncoding()   # 没 endEncoding 的 encoder 一被释放,Metal 直接 abort 整个进程

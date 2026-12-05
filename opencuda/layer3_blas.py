@@ -22,8 +22,14 @@ _BLOCK = 256   # 一维 kernel 每个 block 的线程数
 _LANGUAGE = {"matmul_mpp.metal": rt.LANGUAGE_VERSION_4_0}   # 不在表里的文件按 Metal 的默认版本编
 
 
+_kernels = {}   # (文件名, kernel 名) → Kernel。第 2 层本来就缓存,这里再记一份,省掉每次 launch 前两层查找
+
+
 def _kernel(filename, name):
-    return rt.load_module(filename, _LANGUAGE.get(filename)).kernel(name)
+    kernel = _kernels.get((filename, name))
+    if kernel is None:
+        kernel = _kernels[filename, name] = rt.load_module(filename, _LANGUAGE.get(filename)).kernel(name)
+    return kernel
 
 
 def _blocks(n, block=_BLOCK):

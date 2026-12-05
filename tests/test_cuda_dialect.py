@@ -198,6 +198,9 @@ SKIPPED = {
     "half.metal": "混合精度的矩阵乘用 Metal 4 的 matmul2d 和 half 类型,CUDA 一侧没有对应的 kernel 写法(主机端的对应物"
                   "cublasGemmStridedBatchedEx 写在 layer3_half.matmul 里);同文件的 scale、linear_grad、float_to_half_x4 和只写 half 的"
                   "softmax、LayerNorm 只在各自那一节的注释里写了 CUDA(用到 __half,不在子集里),没有逐位对过,对拍在 tests/test_half.py",
+    "adamw_multi.metal": "一次更新好几个参数的 AdamW:收一个按值传的结构体(装着每个参数的起点、偏差修正)和 7 组指针,方言子集"
+                         "不收结构体参数,按参数造输入的测试也造不出合法的起点表;CUDA 一侧只在注释里说了写法,没有逐位对过,"
+                         "和 adamw 逐位比的对拍在 tests/test_transformer.py",
 }
 # 片段里没有自己那条 <<<>>> 的 kernel,沿用同一文件里哪个 kernel 的发射参数(它们管的元素个数相同)
 BORROWED_LAUNCH = {"mul": "add", "relu": "add", "relu_backward": "add", "fill": "add",
