@@ -101,7 +101,8 @@ class Tensor:
         # unscale_for:梯度带着缩放 S,参数拿到 .grad 前要乘 1/S。只收到一份梯度的参数,这一乘交给产出它的闭包,
         #   并进那里最后一次求和;收到好几份的先相加再乘,和以前一样。
         # pending:输入已经从别的路收到的梯度(残差连接的汇合处)。闭包把自己那一份加上去再返回(加法并进它自己的 kernel),
-        #   这里就不再单独 add。
+        #   这里就不再单独 add。注意力节点(第 5 版)标的是 hints = "always",不管开关都要 pending:它内部一律合并加法,
+        #   加法的先后要和不合并时一样,只能从已有的那份加起。
         fold, absorb = half.folds_unscale(), half.absorbs_adds()
         inverse = 1.0 / half.loss_scale()
         repeated = set() if fold else None   # 被不止一条边用到的节点的 id
@@ -122,13 +123,14 @@ class Tensor:
             if grad is None:
                 continue
             pending = None
-            if (fold or absorb) and getattr(backward_fn, "hints", False):
+            hints = getattr(backward_fn, "hints", False)   # "always":不管 ABSORB_ADD,pending 都要(注意力节点,见 layer4_half.with_hints)
+            if hints and (fold or absorb or hints == "always"):
                 unscale_for = None
                 if fold:   # 要梯度的叶子、整张图里只有这一条边用到它:让闭包把 1/S 乘进去(第 i 项不是 None 就必须乘)
                     unscale_for = tuple(inverse if p._backward is None and p.requires_grad and id(p) not in repeated
                                         else None for p in parents)
                     prescaled.update(id(p) for p, f in zip(parents, unscale_for) if f is not None)
-                if absorb and len({id(p) for p in parents}) == len(parents):   # 同一个输入出现两次时不交给闭包
+                if (absorb or hints == "always") and len({id(p) for p in parents}) == len(parents):   # 同一个输入出现两次时不交给闭包
                     pending = tuple(grads.get(id(p)) for p in parents)
                 parent_grads = backward_fn(grad, unscale_for, pending)
             else:

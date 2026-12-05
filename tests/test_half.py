@@ -898,6 +898,8 @@ def test_fused_gpt_launches_and_uses_the_half_copy(half_mode, launches, monkeypa
     """一次前向:融合时每个 Linear 一次 launch(q、k、v、head 是 linear_half_bias,proj、out 带残差,fc 带 relu 并写 half 副本),
     没有单独的 relu 和残差的 add;out 直接用 fc 写出的 half 副本,所以转 half 的次数比不融合时每层少一次。
     no_grad() 里 fc 不写副本,两边转 half 的次数一样。"""
+    monkeypatch.setattr(half, "FUSE_ATTENTION", False)   # 数的是第 3 版的 kernel;第 5 版的开关另有测试
+    monkeypatch.setattr(half, "LN_HALF_COPY", False)
     model = GPT(**GPT_SMALL, seed=0)
     idx = rng.integers(0, GPT_SMALL["vocab"], (3, GPT_SMALL["context"]))
     layers = GPT_SMALL["layers"]
@@ -1294,7 +1296,11 @@ def test_layer3_matmul_residual():
 
 @pytest.fixture
 def switches(monkeypatch):
-    """set(on) 把六个开关设成「on 里的开、其余关」;测试结束自动换回(monkeypatch)。"""
+    """set(on) 把六个开关设成「on 里的开、其余关」;测试结束自动换回(monkeypatch)。第 5 版的开关(注意力合成一个节点、
+    LayerNorm 写 half 副本)在这里一律关掉:这一节数的是第 4 版的 kernel,第 5 版另有测试(V5_SWITCHES 那一节)。"""
+    monkeypatch.setattr(half, "FUSE_ATTENTION", False)
+    monkeypatch.setattr(half, "LN_HALF_COPY", False)
+
     def set_on(on):
         for name in SWITCHES:
             monkeypatch.setattr(half, name, name in on)
@@ -1439,3 +1445,674 @@ def test_unsplit_weight_grad_still_unscaled(half_mode, switches, launches):
         assert names.count("scale") == 1 and [g for n, g in launches if n == "matmul_half_tn"][0][2] == 1
         results.append(W.grad.numpy())
     assert_bitwise(results[0], results[1])
+
+
+# ================================================================== 5. 注意力合成一个节点(第 5 版,half.metal 的最后几节)
+# 每个新 kernel 和它取代的那串旧 kernel(permute0213、matmul_half_*、causal_softmax_*、layernorm_forward、float_to_half、
+# linear_half_bias、matmul_half_nt_res 的链)逐位比,输入里夹 NaN、±inf、±0;形状含 B = 1、T = 1、17、63、65、257(跨过 64 和
+# 256 的边)、D = 5、7、64、65、H = 3;grid 每一维多发一块,输出整块先填哨兵、后面再带尾巴;写进 [B·T × C] 的那几个另外只发
+# 一组,查别的头的列、别的行一个都没被动。第 3 层:连发 100 次结果一样,输出拿缓存里带旧数据的 buffer 也一样。
+# 第 4 层:五个开关各自真的改变了发的 kernel、开不开逐位相同(GPT 的梯度、训练 20 步);节点本身和不合并的那一串运算比:
+# 参数用了两次、residual 就是 h、residual / h / 某个参数不要梯度、h 另有用处(pending)、no_grad()、在 half 下建图换后端再反向。
+
+V5_SWITCHES = ("FUSE_ATTENTION", "LN_HALF_COPY", "FUSE_QKV", "FUSE_SCORES", "FUSE_DX")
+ATTN_SHAPES = [(1, 1, 1, 1), (1, 3, 17, 5), (2, 3, 17, 64), (1, 2, 65, 65), (2, 1, 64, 64), (1, 3, 63, 7),
+               (1, 1, 257, 33), (2, 2, 129, 5), (1, 2, 256, 64)]   # (B, H, T, D)
+ATTN_IDS = ["B%dH%dT%dD%d" % s for s in ATTN_SHAPES]
+
+
+def half_specials(shape, seed, amp=0.5):
+    """half 的随机数(标准正态乘 amp),夹几个 NaN、±inf、±0。"""
+    r = np.random.default_rng(seed)
+    x = (r.standard_normal(shape) * amp).astype(np.float16)
+    flat = x.reshape(-1)
+    k = min(flat.size, 5)
+    flat[r.choice(flat.size, size=k, replace=False)] = np.array([np.nan, np.inf, -np.inf, 0.0, -0.0], np.float16)[:k]
+    return x
+
+
+def float_specials(shape, seed, amp=1.0):
+    r = np.random.default_rng(seed)
+    x = (r.standard_normal(shape) * amp).astype(np.float32)
+    flat = x.reshape(-1)
+    k = min(flat.size, 5)
+    flat[r.choice(flat.size, size=k, replace=False)] = np.array([np.nan, np.inf, -np.inf, 0.0, -0.0], np.float32)[:k]
+    return x
+
+
+def to_heads(buf, B, T, H, D):
+    """旧做法的拆头:[B·T × C] 的 float → (B·H, T, D)(layer3_transformer.permute0213,和 split_heads 一样)。"""
+    from opencuda import layer3_transformer as lt
+    return lt.permute0213(buf, B, T, H, D)
+
+
+def from_heads(buf, B, T, H, D):
+    """旧做法的并头:(B·H, T, D) → [B·T × C](merge_heads)。"""
+    from opencuda import layer3_transformer as lt
+    return lt.permute0213(buf, B, H, T, D)
+
+
+def attn_inputs(B, H, T, D, seed):
+    """一组注意力的输入:q、k 是 float 的 [B·T × C](旧做法从 float 拆头、再转 half;新做法整块转 half),P 是 (n, T, T) 的 half。"""
+    n, C = B * H, H * D
+    q = rt.to_device(float_specials((B * T, C), seed))
+    k = rt.to_device(float_specials((B * T, C), seed + 1))
+    p = rt.to_device(half_specials((n, T, T), seed + 2))
+    return q, k, p
+
+
+def mixed_sentinel(count, tail, half_out):
+    return half_with_tail(count, tail) if half_out else out_with_tail(count, tail)
+
+
+def host(buf, count, half_out=False):
+    return rt.to_host(buf, np.float16 if half_out else np.float32, count)
+
+
+@pytest.mark.parametrize("B,H,T,D", ATTN_SHAPES, ids=ATTN_IDS)
+def test_attention_nt_kernel(B, H, T, D):
+    """attention_nt(直接在 [B·T × C] 上按头取子矩阵):和旧做法「拆头(permute0213)→ 转 half → matmul_half_nt」逐位相同。
+    grid 每一维多发一块,输出先整块填哨兵、后面带尾巴。"""
+    n, C = B * H, H * D
+    q, k, _ = attn_inputs(B, H, T, D, B + H + T + D)
+    want = lh.matmul(lh.to_half(to_heads(q, B, T, H, D), B * T * C), lh.to_half(to_heads(k, B, T, H, D), B * T * C),
+                     n, T, T, D, trans_b=True)
+    tail = 64 * T + 128
+    c = out_with_tail(n * T * T, tail)
+    half_kernel("attention_nt").launch((blocks_for(T, 64) + 1, blocks_for(T, 64) + 1, n + 1), 128, u32(n), u32(H), u32(T),
+                                       u32(D), lh.to_half(q, B * T * C), lh.to_half(k, B * T * C), c)
+    assert_tail_untouched(c, n * T * T, tail)
+    assert_bitwise(host(c, n * T * T), host(want, n * T * T))
+
+
+@pytest.mark.parametrize("B,H,T,D", ATTN_SHAPES, ids=ATTN_IDS)
+@pytest.mark.parametrize("name", ["attention_nn", "attention_tn", "attention_nn_h16only"])
+def test_attention_mix_kernels(name, B, H, T, D):
+    """attention_nn / tn / nn_h16only:op(P_g)·V_g 直接写进 [B·T × C](并头之后的位置)。和旧做法「拆头 → 转 half →
+    matmul_half_nn/tn → 并头(→ 转 half)」逐位相同。grid 多发一块、哨兵尾巴;另外只发第 0 组(grid 的第三维是 1):
+    除了第 0 组的那 T 行 D 列,整块(别的头的列、别的序列的行)都还是哨兵,也就是没有写到子矩阵外面去。"""
+    n, C, rows = B * H, H * D, B * T
+    half_out, ta = name.endswith("h16only"), name == "attention_tn"
+    _, v, p = attn_inputs(B, H, T, D, 3 * (B + H + T + D))
+    v16 = lh.to_half(v, rows * C)
+    old = from_heads(lh.matmul(p, lh.to_half(to_heads(v, B, T, H, D), rows * C), n, T, D, T, trans_a=ta), B, T, H, D)
+    want = host(lh.to_half(old, rows * C) if half_out else old, rows * C, half_out)
+    tail = 64 * C + 128
+    kernel = half_kernel(name)
+    out = mixed_sentinel(rows * C, tail, half_out)
+    kernel.launch((blocks_for(D, 64) + 1, blocks_for(T, 64) + 1, n + 1), 128, u32(n), u32(H), u32(T), u32(D), p, v16, out)
+    got = host(out, rows * C + tail, half_out)
+    assert_bitwise(got[:rows * C], want)
+    sentinel = HALF_SENTINEL if half_out else SENTINEL
+    assert np.all(got[rows * C:] == sentinel)
+    out = mixed_sentinel(rows * C, tail, half_out)
+    kernel.launch((blocks_for(D, 64), blocks_for(T, 64), 1), 128, u32(n), u32(H), u32(T), u32(D), p, v16, out)
+    got = host(out, rows * C + tail, half_out)
+    mine = np.zeros(rows * C + tail, bool)
+    mine[:rows * C].reshape(rows, C)[:T, :D] = True          # 第 0 组:第 0 条序列的 T 行、第 0 个头的 D 列
+    assert_bitwise(got[mine], want.reshape(rows, C)[:T, :D].reshape(-1))
+    assert np.all(got[~mine] == sentinel)
+
+
+@pytest.mark.parametrize("rows,cols", [(1, 1), (17, 17), (63 * 2, 63), (65 * 3, 65), (257, 257), (300, 1)])
+@pytest.mark.parametrize("amp", [1.0, 40.0])
+def test_causal_softmax_half_kernels(rows, cols, amp):
+    """causal_softmax_h16 / _h16only / causal_softmax_backward_h16only:和 attention.metal 的 causal_softmax_forward、
+    causal_softmax_backward(再 float_to_half)逐位相同。值域放大到 40 倍(exp 溢出、下溢都有),夹 NaN、±inf、±0。
+    grid 多发一个 block,所有输出带哨兵尾巴。"""
+    from opencuda import layer3_transformer as lt
+    x, dy = rt.to_device(float_specials((rows, cols), rows, amp)), rt.to_device(float_specials((rows, cols), cols, amp))
+    scale = 0.125
+    y_old = lt.causal_softmax(x, rows, cols, scale)
+    want_y, want_y16 = host(y_old, rows * cols), host(lh.to_half(y_old, rows * cols), rows * cols, True)
+    want_dx16 = host(lh.to_half(lt.causal_softmax_backward(y_old, dy, rows, cols, scale), rows * cols), rows * cols, True)
+    n, tail, grid = rows * cols, 256, blocks_for(rows, 256) + 1
+    y, y16 = out_with_tail(n, tail), half_with_tail(n, tail)
+    half_kernel("causal_softmax_h16").launch(grid, 256, u32(rows), u32(cols), f32(scale), x, y, y16)
+    assert_tail_untouched(y, n, tail)
+    assert_half_tail(y16, n, tail)
+    assert_bitwise(host(y, n), want_y)
+    assert_bitwise(host(y16, n, True), want_y16)
+    y16 = half_with_tail(n, tail)
+    half_kernel("causal_softmax_h16only").launch(grid, 256, u32(rows), u32(cols), f32(scale), x, y16)
+    assert_half_tail(y16, n, tail)
+    assert_bitwise(host(y16, n, True), want_y16)
+    dx16 = half_with_tail(n, tail)
+    half_kernel("causal_softmax_backward_h16only").launch(grid, 256, u32(rows), u32(cols), f32(scale), y_old, dy, dx16)
+    assert_half_tail(dx16, n, tail)
+    assert_bitwise(host(dx16, n, True), want_dx16)
+
+
+@pytest.mark.parametrize("B,H,T,D", ATTN_SHAPES, ids=ATTN_IDS)
+@pytest.mark.parametrize("amp", [0.5, 8.0])
+def test_attention_softmax_kernels(B, H, T, D, amp):
+    """打分并进 softmax:attention_softmax(写 y、y16)、_h16only(只写 y16)和 attention_softmax_backward(只写 dS16),
+    和分开做(attention_nt 写出打分、再 causal_softmax_h16 / causal_softmax_backward_h16only,上面两个测试已经和最旧的那串比过)
+    逐位相同。amp = 8 时打分到上百、exp 在 float 里溢出和下溢都有;q、k、dO 里有 NaN、±inf。grid 每一维多发一块(x 也多发,
+    多出来的那一列整组返回),输出带哨兵尾巴。"""
+    n, C, rows = B * H, H * D, B * T
+    r = np.random.default_rng(B * 1000 + T)
+    q, k, do, v = (rt.to_device(half_specials((rows, C), seed, amp)) for seed in r.integers(0, 2 ** 31, 4))
+    scale = 1.0 / math.sqrt(D)
+    y_old, y16_old = lh.causal_softmax(lh.attention_scores(q, k, B, H, T, D), n * T, T, scale)
+    ds_old = lh.causal_softmax_backward(y_old, lh.attention_scores(do, v, B, H, T, D), n * T, T, scale)
+    m, tail = n * T * T, 64 * T + 128
+    grid = (2, blocks_for(T, 64) + 1, n + 1)
+    common = (u32(n), u32(H), u32(T), u32(D))
+    y, y16 = out_with_tail(m, tail), half_with_tail(m, tail)
+    half_kernel("attention_softmax").launch(grid, 128, *common, q, k, f32(scale), y, y16)
+    assert_tail_untouched(y, m, tail)
+    assert_half_tail(y16, m, tail)
+    assert_bitwise(host(y, m), host(y_old, m))
+    assert_bitwise(host(y16, m, True), host(y16_old, m, True))
+    y16 = half_with_tail(m, tail)
+    half_kernel("attention_softmax_h16only").launch(grid, 128, *common, q, k, f32(scale), y16)
+    assert_half_tail(y16, m, tail)
+    assert_bitwise(host(y16, m, True), host(y16_old, m, True))
+    ds = half_with_tail(m, tail)
+    half_kernel("attention_softmax_backward").launch(grid, 128, *common, do, v, f32(scale), y_old, ds)
+    assert_half_tail(ds, m, tail)
+    assert_bitwise(host(ds, m, True), host(ds_old, m, True))
+
+
+@pytest.mark.parametrize("rows,cols", [(1, 1), (17, 33), (300, 128), (4111, 7), (257, 65)])
+def test_layernorm_forward_h16_kernel(rows, cols):
+    """layernorm_forward_h16:y、mean、rstd 和 layernorm.metal 的 layernorm_forward 逐位相同,y16 和 float_to_half(y) 逐位相同。
+    x 的值域很宽(到 1e4、加一个大的平移),夹 NaN、±inf、±0。grid 多发一个 block,所有输出带哨兵尾巴。"""
+    from opencuda import layer3_transformer as lt
+    r = np.random.default_rng(rows + cols)
+    X = float_specials((rows, cols), rows, 1e4) + np.float32(7.0)
+    x, g, b = rt.to_device(X), rt.to_device(r.standard_normal(cols).astype(np.float32)), rt.to_device(r.standard_normal(cols).astype(np.float32))
+    want = lt.layer_norm(x, g, b, rows, cols)
+    n, tail = rows * cols, 256
+    y, mean, rstd, y16 = out_with_tail(n, tail), out_with_tail(rows, tail), out_with_tail(rows, tail), half_with_tail(n, tail)
+    half_kernel("layernorm_forward_h16").launch(blocks_for(rows, 256) + 1, 256, u32(rows), u32(cols), x, g, b, y, mean, rstd, y16)
+    for buf, count, w in ((y, n, want[0]), (mean, rows, want[1]), (rstd, rows, want[2])):
+        assert_tail_untouched(buf, count, tail)
+        assert_bitwise(host(buf, count), host(w, count))
+    assert_half_tail(y16, n, tail)
+    assert_bitwise(host(y16, n, True), host(lh.to_half(want[0], n), n, True))
+
+
+@pytest.mark.parametrize("M,N,K", [(1, 1, 1), (1, 81, 7), (333, 1, 65), (130, 70, 33), (64, 64, 64), (300, 517, 5)])
+def test_half_only_linear_and_nt_kernels(M, N, K):
+    """只写 half 的两个:linear_half_bias_h16only 和 linear_half_bias(再 float_to_half)逐位相同;
+    matmul_half_nt_h16only 和 matmul_half_nt(再 float_to_half)逐位相同。linear_half_bias_h16only_x3 的每一套都和单独发一次
+    linear_half_bias_h16only 逐位相同(grid 的第三维多发一套、什么都不写)。grid 多发一块,输出带哨兵尾巴。"""
+    A, B, bias, _ = linear_inputs(M, N, K, seed=M + N + K)
+    A[0, 0], B[-1, -1] = np.float16(np.inf), np.float16(np.nan)
+    a, b, bb = rt.to_device(A), rt.to_device(B), rt.to_device(bias)
+    n, tail = M * N, 64 * N + 128
+    grid = (blocks_for(N, 64) + 1, blocks_for(M, 64) + 1)
+    c16 = half_with_tail(n, tail)
+    half_kernel("linear_half_bias_h16only").launch(grid, 128, u32(M), u32(N), u32(K), a, b, bb, c16)
+    assert_half_tail(c16, n, tail)
+    want = host(lh.to_half(lh.linear(a, b, M, N, K, bias=bb)[0], n), n, True)
+    assert_bitwise(host(c16, n, True), want)
+    Bs = [rt.to_device(linear_inputs(M, N, K, seed=s)[1]) for s in (1, 2)]
+    biases = [rt.to_device(np.random.default_rng(s).standard_normal(N).astype(np.float32)) for s in (3, 4)]
+    outs = [half_with_tail(n, tail) for _ in range(3)]
+    half_kernel("linear_half_bias_h16only_x3").launch(grid + (4,), 128, u32(M), u32(N), u32(K), a, b, *Bs, bb, *biases, *outs)
+    for out, bw, bi in zip(outs, [b] + Bs, [bb] + biases):
+        assert_half_tail(out, n, tail)
+        assert_bitwise(host(out, n, True), host(lh.linear(a, bw, M, N, K, bias=bi, float_out=False)[1], n, True))
+    Bt = rt.to_device((np.random.default_rng(5).standard_normal(N * K) * 0.5).astype(np.float16))
+    c16 = half_with_tail(n, tail)
+    half_kernel("matmul_half_nt_h16only").launch(grid, 128, u32(M), u32(N), u32(K), a, Bt, c16)
+    assert_half_tail(c16, n, tail)
+    assert_bitwise(host(c16, n, True), host(lh.to_half(lh.matmul(a, Bt, 1, M, N, K, trans_b=True), n), n, True))
+
+
+@pytest.mark.parametrize("M,N,K", [(1, 1, 1), (17, 5, 3), (130, 70, 33), (300, 517, 65), (4096, 128, 128)])
+def test_matmul_half_nt_sum3_kernels(M, N, K):
+    """matmul_half_nt_sum3[_res]:((res +) A0·B0ᵀ + A1·B1ᵀ) + A2·B2ᵀ,和一条链(matmul_half_nt、matmul_half_nt_res、
+    matmul_half_nt_res)逐位相同。res 里夹 NaN、±inf、±0。grid 多发一块,输出带哨兵尾巴。"""
+    r = np.random.default_rng(M * N + K)
+    As = [rt.to_device((r.standard_normal(M * K) * 0.5).astype(np.float16)) for _ in range(3)]
+    Bs = [rt.to_device((r.standard_normal(N * K) * 0.5).astype(np.float16)) for _ in range(3)]
+    res = rt.to_device(float_specials(M * N, M + K))
+    n, tail = M * N, 64 * N + 128
+    grid = (blocks_for(N, 64) + 1, blocks_for(M, 64) + 1)
+    for with_res in (False, True):
+        chain = lh.matmul(As[0], Bs[0], 1, M, N, K, trans_b=True, residual=res if with_res else None)
+        for a, b in zip(As[1:], Bs[1:]):
+            chain = lh.matmul(a, b, 1, M, N, K, trans_b=True, residual=chain)
+        c = out_with_tail(n, tail)
+        half_kernel("matmul_half_nt_sum3" + "_res" * with_res).launch(grid, 128, u32(M), u32(N), u32(K), *As, *Bs,
+                                                                         *([res] if with_res else []), c)
+        assert_tail_untouched(c, n, tail)
+        assert_bitwise(host(c, n), host(chain, n))
+
+
+@pytest.mark.parametrize("n", [1, 1000, 70001])
+def test_float_to_half_x4_kernel(n):
+    """float_to_half_x4:四块各自和 float_to_half 逐位相同(值域到 1e5,超出 half 的变 ±inf,很小的变非规格化数)。
+    grid 多发一个 block,四个输出都带哨兵尾巴。"""
+    xs = [rt.to_device(float_specials(n, s + 10, 10.0 ** s)) for s in range(-6, 6, 3)]
+    tail = 256
+    ys = [half_with_tail(n, tail) for _ in range(4)]
+    half_kernel("float_to_half_x4").launch(blocks_for(4 * n, 256) + 1, 256, u32(n), *xs, *ys)
+    for x, y in zip(xs, ys):
+        assert_half_tail(y, n, tail)
+        assert_bitwise(host(y, n, True), host(lh.to_half(x, n), n, True))
+
+
+def attention_kernel_calls(seed):
+    """第 5 版每个新 kernel 经第 3 层的一次调用,返回 [(名字, 调用函数)]:调用函数返回输出 buffer 的列表。"""
+    B, H, T, D = 2, 3, 70, 5
+    n, C, rows = B * H, H * D, B * T
+    r = np.random.default_rng(seed)
+    hq, hk, hv, hd = (rt.to_device(half_specials((rows, C), int(s))) for s in r.integers(0, 2 ** 31, 4))
+    p16 = rt.to_device(half_specials((n, T, T), seed + 7))
+    xf = rt.to_device(float_specials((n * T, T), seed + 8, 4.0))
+    y = lh.causal_softmax(xf, n * T, T, 0.3)[0]
+    w = [rt.to_device((r.standard_normal(C * C) * 0.5).astype(np.float16)) for _ in range(3)]
+    bias = [rt.to_device(r.standard_normal(C).astype(np.float32)) for _ in range(3)]
+    gamma, beta = rt.to_device(r.standard_normal(C).astype(np.float32)), rt.to_device(r.standard_normal(C).astype(np.float32))
+    xs = [rt.to_device(r.standard_normal(C * C).astype(np.float32)) for _ in range(4)]
+    res = rt.to_device(r.standard_normal(rows * C).astype(np.float32))
+    xr = rt.to_device(float_specials((rows, C), seed + 9))
+    return [("attention_nt", lambda: [lh.attention_scores(hq, hk, B, H, T, D)]),
+            ("attention_nn", lambda: [lh.attention_mix(p16, hv, B, H, T, D)]),
+            ("attention_tn", lambda: [lh.attention_mix(p16, hv, B, H, T, D, trans_a=True)]),
+            ("attention_nn_h16only", lambda: [lh.attention_mix(p16, hv, B, H, T, D, half_out=True)]),
+            ("causal_softmax_h16", lambda: list(lh.causal_softmax(xf, n * T, T, 0.3))),
+            ("causal_softmax_h16only", lambda: [lh.causal_softmax(xf, n * T, T, 0.3, keep_float=False)[1]]),
+            ("causal_softmax_backward_h16only", lambda: [lh.causal_softmax_backward(y, xf, n * T, T, 0.3)]),
+            ("attention_softmax", lambda: list(lh.attention_softmax(hq, hk, B, H, T, D, 0.3))),
+            ("attention_softmax_h16only", lambda: [lh.attention_softmax(hq, hk, B, H, T, D, 0.3, keep_float=False)[1]]),
+            ("attention_softmax_backward", lambda: [lh.attention_softmax_backward(hd, hv, y, B, H, T, D, 0.3)]),
+            ("layernorm_forward_h16", lambda: list(lh.layer_norm(xr, gamma, beta, rows, C))),
+            ("linear_half_bias_h16only", lambda: [lh.linear(hq, w[0], rows, C, C, bias=bias[0], float_out=False)[1]]),
+            ("linear_half_bias_h16only_x3", lambda: lh.linear_x3(hq, w, bias, rows, C, C)),
+            ("matmul_half_nt_h16only", lambda: [lh.matmul(hq, w[0], 1, rows, C, C, trans_b=True, half_out=True)]),
+            ("matmul_half_nt_sum3", lambda: [lh.matmul_nt_sum3([hq, hk, hv], w, rows, C, C)]),
+            ("matmul_half_nt_sum3_res", lambda: [lh.matmul_nt_sum3([hq, hk, hv], w, rows, C, C, residual=res)]),
+            ("float_to_half_x4", lambda: lh.to_half_x4(xs, C * C))]
+
+
+def test_attention_kernels_cover_every_new_kernel(launches):
+    """attention_kernel_calls 每一项真的只发了那一个 kernel(下面两个测试靠它覆盖到第 5 版的每个新 kernel)。"""
+    for name, call in attention_kernel_calls(1):
+        launches.clear()
+        call()
+        assert [k for k, _ in launches] == [name]
+
+
+def test_attention_kernels_repeated_without_sync():
+    """每个新 kernel 连发 100 次、各写各的输出、中间不同步:每次结果逐位相同。"""
+    for name, call in attention_kernel_calls(2):
+        outs = [call() for _ in range(100)]
+        first = [rt.to_host(b, np.uint8, b.nbytes) for b in outs[0]]
+        for o in outs[1:]:
+            for got, want in zip(o, first):
+                np.testing.assert_array_equal(rt.to_host(got, np.uint8, got.nbytes), want, err_msg=name)
+
+
+def test_attention_kernels_write_every_output_byte(monkeypatch):
+    """输出拿缓存里带旧数据的 buffer(第 2 层的 malloc 从缓存拿到的先整块填 0xFF:float、half 都是 NaN)和拿全新的(全 0)
+    结果逐位相同:每个新 kernel 都把输出写满了。"""
+    for name, call in attention_kernel_calls(3):
+        want = [rt.to_host(b, np.uint8, b.nbytes) for b in call()]
+        real_malloc, poisoned = rt.malloc, []
+
+        def malloc(nbytes):
+            before = rt._cached_bytes
+            buf = real_malloc(nbytes)
+            if rt._cached_bytes < before:
+                rt.synchronize()
+                buf._host(np.uint8, nbytes)[:] = 0xFF
+                poisoned.append(nbytes)
+            return buf
+        rt.synchronize()
+        monkeypatch.setattr(rt, "malloc", malloc)
+        got = call()
+        monkeypatch.undo()
+        assert sum(b.nbytes for b in got) <= sum(poisoned), name   # 输出确实是从缓存拿的旧 buffer
+        for g, w in zip(got, want):
+            np.testing.assert_array_equal(rt.to_host(g, np.uint8, g.nbytes), w, err_msg=name)
+
+
+def test_layer3_attention_checks_sizes():
+    a = rt.to_device(np.zeros(100, np.float16))   # B·T·C = 2·4·15 = 120 个 half,只有 100 个
+    with pytest.raises(ValueError, match="A 应该有"):
+        lh.attention_scores(a, a, 2, 3, 4, 5)
+    with pytest.raises(ValueError, match="至少是 1"):
+        lh.attention_scores(a, a, 0, 3, 4, 5)
+    big = rt.to_device(np.zeros(1000, np.float16))
+    with pytest.raises(ValueError, match="P 应该有"):
+        lh.attention_mix(rt.to_device(np.zeros(90, np.float16)), big, 2, 3, 4, 5)   # P 要 6·4·4 = 96 个
+    with pytest.raises(ValueError, match="只做了不转置"):
+        lh.attention_mix(big, big, 1, 1, 4, 5, trans_a=True, half_out=True)
+    with pytest.raises(ValueError, match="只写 half 的 linear"):
+        lh.linear(big, big, 4, 5, 6, float_out=False)
+    with pytest.raises(ValueError, match="只写 half 只支持"):
+        lh.matmul(big, big, 1, 4, 5, 6, half_out=True)
+    with pytest.raises(ValueError, match="正好四块"):
+        lh.to_half_x4([big] * 3, 4)
+
+
+def test_attention_kernels_launch_exactly_128_threads(monkeypatch):
+    """用到 matmul2d 的新 kernel 都按 128 个线程发(少发不报错,静默算错);grid 是 (列块, 行块, 组)。"""
+    seen = []
+    real_launch = rt.Kernel.launch
+
+    def spy(kernel, grid, block, *args):
+        seen.append((kernel.name, rt._dim3(block, "block"), rt._dim3(grid, "grid")))
+        return real_launch(kernel, grid, block, *args)
+    monkeypatch.setattr(rt.Kernel, "launch", spy)
+    calls = dict(attention_kernel_calls(4))
+    for name in ("attention_nt", "attention_nn", "attention_tn", "attention_nn_h16only", "attention_softmax",
+                 "attention_softmax_h16only", "attention_softmax_backward", "linear_half_bias_h16only",
+                 "linear_half_bias_h16only_x3", "matmul_half_nt_h16only", "matmul_half_nt_sum3", "matmul_half_nt_sum3_res"):
+        seen.clear()
+        calls[name]()
+        assert [s[:2] for s in seen] == [(name, (128, 1, 1))]
+    B, H, T, D = 2, 3, 70, 5   # attention_kernel_calls 的形状
+    expect = {"attention_nt": (2, 2, 6), "attention_nn": (1, 2, 6), "attention_softmax": (1, 2, 6),
+              "linear_half_bias_h16only_x3": (1, 3, 3)}
+    for name, grid in expect.items():
+        seen.clear()
+        calls[name]()
+        assert seen[0][2] == grid, name
+
+
+# ---------------------------------------------------------------- 第 4 层:五个开关、节点本身和不合并的那一串运算比
+
+@pytest.fixture
+def v5(monkeypatch):
+    """set(on) 把第 5 版的五个开关设成「on 里的开、其余关」(第 4 版的六个开关保持默认的全开);测试结束自动换回。"""
+    def set_on(on):
+        for name in V5_SWITCHES:
+            monkeypatch.setattr(half, name, name in on)
+    return set_on
+
+
+V5_GPT = dict(vocab=67, context=70, width=30, heads=3, layers=2)   # 每头 D = 10,T = 70 跨过 64,batch 4 → 280 行
+
+
+def v5_backward_once(on, set_on, launches, seed=0, batch=4):
+    """V5_GPT 前向、反向一次(half,带缩放),返回 (前向发的 kernel 名, 反向发的, 每个参数的梯度, loss)。"""
+    set_on(on)
+    model = GPT(**V5_GPT, seed=seed)
+    randomize(model, seed=seed + 1)
+    r = np.random.default_rng(seed)
+    idx = r.integers(0, V5_GPT["vocab"], (batch, V5_GPT["context"]))
+    labels = Tensor.from_numpy(r.integers(0, V5_GPT["vocab"], batch * V5_GPT["context"]).astype(np.uint32))
+    launches.clear()
+    loss = cross_entropy(model(idx), labels)
+    forward = [name for name, _ in launches]
+    launches.clear()
+    loss.backward()
+    return forward, [name for name, _ in launches], [p.grad.numpy() for p in model.parameters()], loss.numpy()
+
+
+@pytest.mark.parametrize("switch", V5_SWITCHES)
+def test_each_v5_switch_changes_the_kernels_and_not_the_numbers(switch, half_mode, v5, launches):
+    """每个开关:只开它(后三个是节点内部的做法,连同 FUSE_ATTENTION 一起开)、和对照(全关;后三个的对照是只开 FUSE_ATTENTION)
+    比,前向、反向发的 kernel 按这个开关该有的样子变了,loss 和每个参数的梯度逐位相同;全开、和只关掉它比,也逐位相同。"""
+    layers = V5_GPT["layers"]
+    inner = switch in ("FUSE_QKV", "FUSE_SCORES", "FUSE_DX")
+    base_on = {"FUSE_ATTENTION"} if inner else set()
+    on = v5_backward_once(base_on | {switch}, v5, launches)
+    off = v5_backward_once(base_on, v5, launches)
+    for a, b in zip(on[2] + [on[3]], off[2] + [off[3]]):
+        assert_bitwise(a, b)
+    for a, b in zip(v5_backward_once(set(V5_SWITCHES), v5, launches)[2],
+                    v5_backward_once(set(V5_SWITCHES) - {switch}, v5, launches)[2]):
+        assert_bitwise(a, b)
+    (f_on, b_on), (f_off, b_off) = on[:2], off[:2]
+    if switch == "FUSE_ATTENTION":   # 没有 permute,没有拆开的 bmm、softmax;q、k、v 只写 half
+        assert "permute0213" not in f_on + b_on and f_off.count("permute0213") == 4 * layers
+        assert b_off.count("permute0213") == 4 * layers
+        assert f_on.count("linear_half_bias_h16only") == 3 * layers and f_on.count("attention_nn_h16only") == layers
+        assert f_on.count("causal_softmax_h16") == layers and "causal_softmax_forward" not in f_on
+        assert b_on.count("causal_softmax_backward_h16only") == layers and "causal_softmax_backward" not in b_on
+        assert b_on.count("matmul_half_nt_h16only") == layers
+        assert b_on.count("attention_tn") == 2 * layers and b_on.count("attention_nn") == layers
+        assert b_on.count("attention_nt") == layers and f_on.count("attention_nt") == layers
+        assert f_off.count("float_to_half") - f_on.count("float_to_half") == 5 * layers   # q、k、P、V、O 不再单独转
+        assert b_off.count("float_to_half") - b_on.count("float_to_half") == 2 * layers   # dO、dS 不再单独转
+    elif switch == "LN_HALF_COPY":   # 每层两个 LayerNorm、加上 ln_f:顺手写 half,各少转一次
+        assert f_on.count("layernorm_forward_h16") == 2 * layers + 1 and "layernorm_forward" not in f_on
+        assert f_off.count("float_to_half") - f_on.count("float_to_half") == 2 * layers + 1
+    elif switch == "FUSE_QKV":
+        assert f_on.count("float_to_half_x4") == layers and f_on.count("linear_half_bias_h16only_x3") == layers
+        assert "linear_half_bias_h16only" not in f_on
+        assert f_off.count("float_to_half") - f_on.count("float_to_half") == 4 * layers
+    elif switch == "FUSE_SCORES":    # 打分、dP 不写出去
+        assert f_on.count("attention_softmax") == layers and "attention_nt" not in f_on + b_on
+        assert b_on.count("attention_softmax_backward") == layers and "causal_softmax_backward_h16only" not in b_on
+    elif switch == "FUSE_DX":        # dh 的三次加法一个 kernel:少两次 matmul_half_nt(_res)
+        assert b_on.count("matmul_half_nt_sum3") == layers
+        assert sum(b_off.count(k) for k in ("matmul_half_nt", "matmul_half_nt_res")) - \
+            sum(b_on.count(k) for k in ("matmul_half_nt", "matmul_half_nt_res")) == 3 * layers
+
+
+def test_all_v5_switches_off_is_the_old_path(half_mode, v5, launches):
+    """五个开关全关时一个第 5 版的新 kernel 都不发(就是第 4 版的做法),loss 和梯度和全开逐位相同。"""
+    new = {"attention_nt", "attention_nn", "attention_tn", "attention_nn_h16only", "causal_softmax_h16", "causal_softmax_h16only",
+           "causal_softmax_backward_h16only", "attention_softmax", "attention_softmax_h16only", "attention_softmax_backward",
+           "layernorm_forward_h16", "linear_half_bias_h16only", "linear_half_bias_h16only_x3", "matmul_half_nt_h16only",
+           "matmul_half_nt_sum3", "matmul_half_nt_sum3_res", "float_to_half_x4"}
+    forward, backward, grads, loss = v5_backward_once(set(), v5, launches)
+    assert not new & set(forward + backward)
+    _, _, grads_on, loss_on = v5_backward_once(set(V5_SWITCHES), v5, launches)
+    for a, b in zip(grads + [loss], grads_on + [loss_on]):
+        assert_bitwise(a, b)
+
+
+def test_v5_switches_training_bitwise(half_mode, v5):
+    """MID 上训练 20 步:五个开关全关、全开、每个单独开(后三个连同 FUSE_ATTENTION),每一步的 loss 和最后的每个参数逐位相同;
+    拆不拆 K 各比一次(拆 K 改变数值,两边要在同样的拆法下比)。(开发时另在 S、M 配置上训练 200 步、L 配置 40 步,和改动前的
+    代码逐位比过。)"""
+    for split in (8, 1):
+        half.SPLIT_K = split
+        try:
+            v5(set())
+            base = train(20, MID, seed=7)
+            for on in [set(V5_SWITCHES), {"FUSE_ATTENTION"}, {"LN_HALF_COPY"}] + \
+                      [{"FUSE_ATTENTION", s} for s in ("FUSE_QKV", "FUSE_SCORES", "FUSE_DX")]:
+                v5(on)
+                other = train(20, MID, seed=7)
+                assert other[0] == base[0], (split, on)
+                for a, b in zip(other[1], base[1]):
+                    assert_bitwise(a, b)
+        finally:
+            half.SPLIT_K = 8
+
+
+class _Attn:
+    """测试用的四个 Linear(q、k、v、proj),可以指定哪几个是同一个对象。"""
+    def __init__(self, C, seed, share=None):
+        r = np.random.default_rng(seed)
+        self.layers = [Linear(C, C, r) for _ in range(4)]
+        for layer in self.layers:   # bias 也随机,别让 0 盖住广播方向的错
+            layer.bias = Tensor.from_numpy(r.uniform(-0.5, 0.5, C).astype(np.float32), requires_grad=True)
+        for i, j in share or ():
+            self.layers[i] = self.layers[j]
+
+    def params(self):
+        seen, out = set(), []
+        for layer in self.layers:
+            for p in (layer.weight, layer.bias):
+                if id(p) not in seen:
+                    seen.add(id(p))
+                    out.append(p)
+        return out
+
+
+def attention_case(case, fuse, monkeypatch):
+    """用 Block.attention 的两种做法(合成一个节点 / 不合并)算同一个小例子的前向、反向,返回 (输出, 各叶子的梯度, loss)。
+    case 决定怎么接(见 ATTN_CASES):默认 h = Linear(x)、residual = x(x 是要梯度的叶子),和 GPT 里一样是两个不同的 Tensor。"""
+    from opencuda.layer4_transformer import Block, add
+    monkeypatch.setattr(half, "FUSE_ATTENTION", fuse)
+    B, H, T, D = (1, 3, 15, 5) if case == "h_is_weight" else (2, 3, 17, 5)   # h_is_weight 要 B·T = C
+    C, rows = H * D, B * T
+    share = {"q_is_k": [(1, 0)], "all_same": [(1, 0), (2, 0), (3, 0)]}.get(case)
+    attn = _Attn(C, 5, share)
+    r = np.random.default_rng(6)
+    X, R = r.standard_normal((rows, C)).astype(np.float32), r.standard_normal((rows, C)).astype(np.float32)
+    frozen_x = ("h_no_grad", "proj_only", "res_only", "v_proj_only", "k_only", "q_only")
+    x = Tensor.from_numpy(X, requires_grad=case not in frozen_x)
+    block = Block.__new__(Block)
+    block.heads = H
+    block.query, block.key, block.value, block.proj = attn.layers
+    if case == "param_no_grad":
+        attn.layers[1].weight.requires_grad = False
+        attn.layers[3].bias.requires_grad = False
+    trainable = {"v_proj_only": (4, 5, 6, 7), "proj_only": (6, 7), "res_only": (), "k_only": (2, 3), "q_only": (0, 1)}.get(case)
+    if trainable is not None:   # 只有这几个参数(按 Wq、bq、Wk、bk、Wv、bv、Wo、bo 编号)要梯度
+        for i, p in enumerate(t for layer in attn.layers for t in (layer.weight, layer.bias)):
+            p.requires_grad = i in trainable
+    h, residual = linear(Linear(C, C, np.random.default_rng(7)), x), x
+    if case in ("h_is_residual", "h_no_grad", "res_pending_alias", "v_proj_only", "k_only", "q_only", "h_is_weight"):
+        h = x                                       # h 就是 residual(都是 x)
+        if case == "h_is_weight":                   # h 又是 q 的权重(x 是 C × C 的叶子):dh 里还要加上 dWq,加在 q 那一路之后
+            attn.layers[0].weight = x
+    elif case in ("proj_only", "res_only"):         # h 不要梯度;residual 是另一个要梯度的叶子
+        h, residual = Tensor.from_numpy(X), Tensor.from_numpy(R, requires_grad=True)
+    elif case == "h_leaf":                          # h 是只在这里用的叶子,residual 是另一个叶子
+        h, residual = x, Tensor.from_numpy(R, requires_grad=True)
+    elif case in ("res_no_grad", "res_leaf"):       # residual 是另一个(只在这里用的)叶子,要不要梯度两种
+        residual = Tensor.from_numpy(R, requires_grad=case == "res_leaf")
+    elif case == "no_residual":
+        residual = None
+    out = block.attention(h, B, residual=residual)
+    if case in ("res_pending", "res_pending_alias"):   # residual 另有用处、先处理:反向走到注意力时 residual 已经有 pending
+        out = add(add(out, residual), linear(attn.layers[1], residual))
+    if case == "h_used_elsewhere":   # h 另有用处:那两个运算先处理,反向走到注意力时 h 已经收到了梯度(pending)
+        out = add(add(out, h), linear(attn.layers[0], h))
+    if case == "param_used_elsewhere":
+        out = add(out, linear(attn.layers[2], out))
+    labels = Tensor.from_numpy(np.arange(rows, dtype=np.uint32) % C)
+    loss = cross_entropy(out, labels)
+    loss.backward()
+    leaves = [x] + attn.params() + ([residual] if residual is not None and residual is not x else [])
+    assert all(t.requires_grad == (t.grad is not None) for t in leaves)   # 要梯度的都拿到了,不要的都没有
+    return out.numpy(), [None if t.grad is None else t.grad.numpy() for t in leaves], loss.numpy()
+
+
+ATTN_CASES = ["plain", "no_residual", "q_is_k", "all_same", "h_is_residual", "h_leaf", "res_no_grad", "res_leaf",
+              "param_no_grad", "h_no_grad", "h_used_elsewhere", "param_used_elsewhere", "res_pending", "res_pending_alias",
+              "v_proj_only", "proj_only", "res_only", "k_only", "q_only", "h_is_weight"]
+
+
+@pytest.mark.parametrize("case", ATTN_CASES)
+@pytest.mark.parametrize("v4_switches", ["all", "none"])
+def test_fused_attention_matches_unfused(case, v4_switches, half_mode, monkeypatch):
+    """Block.attention 合成一个节点(FUSE_ATTENTION)和不合并(三个 linear、拆头、bmm、softmax、bmm、并头、带残差的 linear)
+    比:输出、loss、每个叶子的梯度逐位相同。各种接法:不带残差;q 和 k 用同一个 Linear、四个用同一个(参数在节点里当了好几个
+    角色);residual 就是 h;h 是叶子(要梯度,只在这里用);residual 不要梯度 / 是叶子;某个参数不要梯度;h 不要梯度(只有参数
+    要);h 另有用处(反向时 h 已经收到了 pending);某个参数在节点外又用了一次;residual 另有用处(residual 收到 pending,
+    residual 是不是 h 各一次);只有 v、proj 两路要梯度(P 不要梯度,前向不留 float 的 P);只有 proj 和 residual 要
+    (不算 dO);只有 residual 要;只有 k 的参数要、只有 q 的参数要(P 要梯度,另一路不算);h 同时是 q 的权重(dh 和 dWq
+    加给同一个 Tensor,先后要对;这时 dh 不走 FUSE_DX 的一次加完)。第 4 版的六个开关全开、全关各比一次(全关时 ABSORB_ADD 不给 pending,节点仍然要拿到
+    pending 才能按原来的顺序加:with_hints 的 always)。"""
+    if v4_switches == "none":
+        for name in SWITCHES:
+            monkeypatch.setattr(half, name, False)
+    results = [attention_case(case, fuse, monkeypatch) for fuse in (False, True)]
+    (o0, g0, l0), (o1, g1, l1) = results
+    assert_bitwise(o1, o0)
+    assert_bitwise(l1, l0)
+    assert len(g0) == len(g1)
+    for a, b in zip(g1, g0):
+        assert (a is None) == (b is None)
+        if a is not None:
+            assert_bitwise(a, b)
+
+
+def test_fused_attention_is_one_node_with_deduplicated_parents(half_mode):
+    """合成之后整段注意力是计算图里的一个运算,输入是 (residual,) h 和八个参数、去掉重复的(residual 就是 h、两个 Linear 是同一个
+    时只算一次),反向闭包认 always 的提示。"""
+    from opencuda.layer4_transformer import fused_attention
+    attn = _Attn(6, 1)
+    h = Tensor.from_numpy(rand(8, 6), requires_grad=True)
+    out = fused_attention(h, 2, 2, attn.layers, residual=h)
+    assert out._parents == (h,) + tuple(attn.params()) and out._backward.hints == "always"
+    shared = _Attn(6, 1, share=[(1, 0)])
+    out = fused_attention(h, 2, 2, shared.layers)
+    assert out._parents == (h,) + tuple(shared.params()) and len(out._parents) == 1 + 6
+    with pytest.raises(ValueError, match="拆不成"):
+        fused_attention(h, 3, 2, attn.layers)
+    with pytest.raises(ValueError, match="residual"):
+        fused_attention(h, 2, 2, attn.layers, residual=Tensor.from_numpy(rand(8, 5)))
+
+
+def test_fused_attention_no_grad_and_switching_backend(half_mode, launches, monkeypatch):
+    """no_grad() 里:合成和不合并的输出逐位相同,只写 half 的 softmax(不写 float 的 P),结果上不挂 half 副本,也不进计算图。
+    在 half 下建图、换成 naive 再 backward(不缩放,两个提示里 unscale_for 不给、pending 照样给):和不合并的做法同样这么做时
+    逐位相同。"""
+    from opencuda.layer4_transformer import Block
+    attn = _Attn(15, 2)
+    block = Block.__new__(Block)
+    block.heads = 3
+    block.query, block.key, block.value, block.proj = attn.layers
+    X = rand(34, 15)
+    outs = []
+    for fuse in (False, True):
+        monkeypatch.setattr(half, "FUSE_ATTENTION", fuse)
+        with no_grad():
+            launches.clear()
+            out = block.attention(Tensor.from_numpy(X), 2, residual=Tensor.from_numpy(X))
+        assert out._parents == () and out._half is None
+        if fuse:
+            assert "attention_softmax_h16only" in [n for n, _ in launches]
+        outs.append(out.numpy())
+    assert_bitwise(outs[1], outs[0])
+    grads = []
+    for fuse in (False, True):
+        monkeypatch.setattr(half, "FUSE_ATTENTION", fuse)
+        half.set_matmul("half")
+        x = Tensor.from_numpy(X, requires_grad=True)
+        loss = cross_entropy(block.attention(x, 2, residual=x), Tensor.from_numpy(np.arange(34, dtype=np.uint32) % 15))
+        half.set_matmul("naive")
+        loss.backward()
+        grads.append([t.grad.numpy() for t in [x] + attn.params()])
+    for a, b in zip(*grads):
+        assert_bitwise(a, b)
+
+
+def test_layer_norm_half_copy(half_mode, launches, monkeypatch):
+    """layer_norm(…, half_copy=True):half 模式、LN_HALF_COPY 开着、结果进计算图时,一个 kernel(layernorm_forward_h16)顺手写
+    half 副本挂在结果上,和 to_half(结果) 逐位相同,后面的矩阵乘直接用它(不再发 float_to_half);no_grad()、别的后端、
+    开关关着、half_copy=False 时都不写不挂,发原来的 layernorm_forward。输出、梯度和不写时逐位相同。"""
+    from opencuda.layer4_transformer import LayerNorm
+    ln = LayerNorm(33)
+    ln.gamma = Tensor.from_numpy(rand(33) + np.float32(1.0), requires_grad=True)
+    ln.beta = Tensor.from_numpy(rand(33), requires_grad=True)
+    W = Tensor.from_numpy(rand(33, 7), requires_grad=True)
+    X = rand(70, 33)
+    results = []
+    for copy in (False, True):
+        monkeypatch.setattr(half, "LN_HALF_COPY", copy)
+        x = Tensor.from_numpy(X, requires_grad=True)
+        launches.clear()
+        y = ln(x, half_copy=True)
+        names = [n for n, _ in launches]
+        assert names == ["layernorm_forward_h16" if copy else "layernorm_forward"]
+        assert (y._half is not None) == copy
+        if copy:
+            assert y._half[0] is y.buf
+            assert_bitwise(blas.download(y._half[1], np.float16, y.size), blas.download(lh.to_half(y.buf, y.size), np.float16, y.size))
+        launches.clear()
+        out = matmul(y, W)
+        assert [n for n, _ in launches].count("float_to_half") == (1 if copy else 2)   # W 每次现转;y 用副本
+        cross_entropy(out, Tensor.from_numpy(np.arange(70, dtype=np.uint32) % 7)).backward()
+        results.append([y.numpy(), out.numpy()] + [t.grad.numpy() for t in (x, ln.gamma, ln.beta, W)])
+    for a, b in zip(*results):
+        assert_bitwise(a, b)
+    x = Tensor.from_numpy(X, requires_grad=True)
+    for setup in ("no_grad", "naive", "no_flag"):
+        launches.clear()
+        if setup == "no_grad":
+            with no_grad():
+                y = ln(x, half_copy=True)
+        elif setup == "naive":
+            half.set_matmul("naive")
+            y = ln(x, half_copy=True)
+            half.set_matmul("half")
+        else:
+            y = ln(x)
+        assert y._half is None and [n for n, _ in launches] == ["layernorm_forward"], setup

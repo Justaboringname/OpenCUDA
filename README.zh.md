@@ -362,6 +362,8 @@ return self.proj(merge_heads(bmm(weights, v), batch))      # (B·H, T, D) → [B
 4. `causal_softmax` 把打分乘以 1/√D,把每一行变成加起来等于 1 的权重,只算到这一行自己的位置为止;其余的格子写精确的 0。
 5. `bmm(weights, v)` 按权重混合 value,`merge_heads` 用同一个 `permute0213` 把各个头并排放回去,最后一个 `Linear` 做投影。
 
+上面是 float32 后端的做法。混合精度(`--matmul half`,GPT 示例训练的默认)时,这一整段在计算图里合成一个运算,算的数和上面一步步做逐位相同,做法见下面「混合精度」里「注意力合成一个运算」那一条。
+
 #### GPT 部分加了什么
 
 7 个 kernel,放在 3 个文件里;第 3 层、第 4 层各一个文件;这 5 个文件共 731 行。其余都和 MNIST 网络共用:`Linear` 的矩阵乘和加 bias、残差连接的 `add`、ReLU、交叉熵,以及 LayerNorm 反向要用的 `column_sum`。下表里 CUDA 和 PyTorch 的对应照抄自 kernel 文件开头和 docstring,这些对照是对着官方文档核过的。
@@ -469,7 +471,7 @@ him be imagined that the guardians of the law. And if he who does
 
 **`column_sum` 分段求和。** LayerNorm 的 γ、β 和每个 bias 的梯度,都要把所有行按列加起来:GPT 里行数是 B·T,4,096 到 16,384;强化学习里是 2,048,000 行。原来一个线程顺着加一整列,只有列数那么多个线程在干活,这个 kernel 占了 GPT 训练 GPU 时间的 32% 到 46%。现在每列按 256 行切成一段段,一个线程加一段,写出各段的部分和,再一轮轮加到只剩一段,和 `sum_all` 的做法一样(`bias.metal`、`layer3_blas.column_sum`)。行数不超过 256 时和原来逐位相同,所以 MNIST 和造词模型的数字没变;行数更大时求和的顺序变了,GPT 和强化学习的数字在最后一两位上和以前不同。
 
-**混合精度。** `--matmul half` 时,第 4 层所有的矩阵乘(`Linear` 和词嵌入用的 `matmul`、注意力用的 `bmm`,连同它们的反向)把两个输入转成 half(16 位浮点),用 Metal 4 的 `matmul2d` 乘,按 float 累加,输出 float32。LayerNorm、softmax、加法、交叉熵、AdamW 这些运算,以及参数和梯度,都仍是 float32。kernel 在 `half.metal`,和矩阵乘基准测试的第 7 级是同一个 `matmul2d`、同样的安全配置,多了转置标志和批量。开关是 `layer4_half.set_matmul(name)`;库的默认仍是 `naive`,只有 GPT 示例的训练默认打开 `half`。接法上有六点:
+**混合精度。** `--matmul half` 时,第 4 层所有的矩阵乘(`Linear` 和词嵌入用的 `matmul`、注意力用的 `bmm`,连同它们的反向)把两个输入转成 half(16 位浮点),用 Metal 4 的 `matmul2d` 乘,按 float 累加,输出 float32。LayerNorm、softmax、加法、交叉熵、AdamW 这些运算,以及参数和梯度,都仍是 float32。kernel 在 `half.metal`,和矩阵乘基准测试的第 7 级是同一个 `matmul2d`、同样的安全配置,多了转置标志和批量。开关是 `layer4_half.set_matmul(name)`;库的默认仍是 `naive`,只有 GPT 示例的训练默认打开 `half`。接法上有七点:
 
 - **转一次,反复用。** 计算图里算出来的激活,half 副本只转一次,挂在 Tensor 上:同一份喂给 q、k、v 三个 `Linear`,前向和反向也共用。反向进来的梯度也只转一次,dA、dB 共用。参数和输入数据每次前向时现转,副本不挂在参数上,因为优化器会原地改参数,存下来的副本会过时;同一步的反向直接用它的前向转好的那份,那也正是前向实际用到的值。
 - **反向不做显式转置。** dA = dC·Bᵀ、dB = Aᵀ·dC 用 `matmul2d` 的转置标志直接读同一份 half;float32 的路径是先用 `transpose` 做出一份转置矩阵。注意力的 `bmm` 也走 `matmul2d`,一次发射算完一批。
@@ -477,6 +479,7 @@ him be imagined that the guardians of the law. And if he who does
 - **bias、残差、ReLU 并进矩阵乘。** GPT 里每个 `Linear` 只发射一次 kernel(`half.metal` 的 `linear_half*`):`matmul2d` 的结果先留在 `cooperative_tensor` 里,分散在这个 threadgroup 128 个线程的寄存器上,每个线程对自己那几格加 bias、有残差的(注意力的输出投影、MLP 的第二层)再加残差、要 ReLU 的(MLP 的第一层)再过 ReLU,然后才写出去。MLP 第一层还在同一个 kernel 里顺手写出输出的 half 副本,第二层直接拿它乘。分开做的话,矩阵乘、加 bias、ReLU、加残差、转 half 每一步都要把整块激活再读写一遍。算术和一步步做逐位相同;反向拿输出当 ReLU 的掩码,放行的和拿输入判断时完全一样。
 - **权重梯度沿 K 拆开。** `Linear` 的权重梯度 dW = xᵀ·dC 输出很小(GPT 里 128×128 到 384×1536,4 到 144 个 64×64 的块,一块一个 threadgroup),K = B·T 却很长(4,096 到 16,384),threadgroup 太少,喂不饱 GPU。K 能被 8 整除、输出不超过 48 个块时(只对单个矩阵乘,注意力的批量矩阵乘不拆;输出块多了不拆也喂得饱 GPU,拆了反而慢),把 K 切成 8 段,在同一块内存上当成一批 8 个矩阵乘算,再按列把 8 份部分和加起来。加法的顺序变了,梯度在最后几位上和以前不同。
 - **反向少读写几遍梯度。** 大配置卡在内存带宽上,最小的配置卡在发射次数上,所以反向里有几步合并了,每一处都和以前逐位相同,在 `layer4_half` 里各有一个开关,方便对比。`Linear` 反向的第一遍是一个 kernel(`half.metal` 的 `linear_grad*`):读进上游梯度(ReLU 那层连同前向的输出,当掩码),写出两个反向矩阵乘都要读的 half 副本,顺手把 bias 梯度的第一轮加出来;以前 ReLU 的反向、转 half、按列求和各自把整块梯度再读写一遍。LayerNorm 的反向不再写出 dy·x̂ 让按列求和读回来,一个 kernel 边现算边把 γ、β 的梯度加起来。残差连接让同一个激活收到两份梯度的地方,加法放进产出第二份的那个 kernel 里做(LayerNorm 的反向,或者 q、k、v 共用输入时 dx 那次矩阵乘的 `matmul2d` epilogue),不再单独一次 `add`。反向里的按列求和都先把 16 行读进寄存器、再按原来的顺序加:线程少的时候(4,096 行 × 128 列只有 2,048 个线程),一次读一个数的线程大部分时间在等内存。
+- **注意力合成一个运算。** 注意力那一段原来是十来个运算(q、k、v 三个 `Linear`、三次拆头、`bmm`、softmax、`bmm`、并头、输出投影),每个都写出一块 float 的结果、下一个再读回来转 half;大配置每层光是打分矩阵就是 100 MB。现在整段是计算图里的一个节点(`layer4_half.attention`),中间量不建 Tensor,只写下一步真正要读的那一份:q、k、v 只写 half,而且不拆头,留在 `[B·T × C]` 的排布里;注意力的批量矩阵乘直接在这个排布上按头取子矩阵(`matmul2d` 的张量带行距,第 b 个序列的第 h 个头就是从第 b·T 行、第 h·D 列起的 T 行 D 列);打分不写出去,一个 kernel 沿列一块块现算、直接做因果 softmax,写出反向要的 float 权重和下一个矩阵乘要的 half 副本;权重乘 value 的结果只写 half,直接写到并头之后的位置。反向同样不拆头并头:dP 并进 softmax 的反向,dS 只写 half,dQ、dK、dV 直接写成 `[B·T × C]`,q、k、v 三路传给输入的梯度一个 kernel 加完。一次 permute 都不发。逐位相同靠两件事:softmax 里按行求 max、求和那一步仍是一个线程顺着列加一整行,顺序和原来一样;各个输入收到梯度的先后(先是残差和输出投影,再是 v、k、q 三路)也和原来一样。LayerNorm 的结果接着喂给矩阵乘时,同一个 kernel 顺手写出 half 副本。每一处在 `layer4_half` 里都有开关(`FUSE_ATTENTION` 等五个)。
 
 和 PyTorch、CUDA 的对照,照 `layer4_half.py`、`layer3_half.py` 的 docstring:
 
@@ -487,6 +490,7 @@ him be imagined that the guardians of the law. And if he who does
 | `layer3_half.matmul` | `cublasGemmStridedBatchedEx`,A、B 取 `CUDA_R_16F`,C 取 `CUDA_R_32F`,计算类型 `CUBLAS_COMPUTE_32F` | 都是主机端一次调用算完一批:half 输入,按 float 累加,float32 输出。 |
 | `layer3_half.matmul(..., split=8)` | cuBLASLt 的 `CUBLASLT_ALGO_CONFIG_SPLITK_NUM` 配 `CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE` | 都是把 K 的几段并行算,部分和按计算类型存着,另一步再加起来。这里拆不拆由调用方定。 |
 | `layer3_half.linear` | `cublasLtMatmul` 配 epilogue `CUBLASLT_EPILOGUE_BIAS` 或 `CUBLASLT_EPILOGUE_RELU_BIAS`;残差是 `beta = 1`、C 放残差、D 放输出 | cuBLASLt 的文档没写 beta·C、bias、ReLU 谁先谁后;这里是 bias、残差、再 ReLU。同时写一份输出的 half 副本,没找到对应。 |
+| `layer3_half.attention_scores`、`attention_mix`(在 `[B·T × C]` 上按头取子矩阵) | 带指针数组的批量 GEMM:`cublasSgemmBatched` 的 `Aarray` 等是「arrays of pointers to matrices」,`lda` 是每个矩阵的 leading dimension;half 输入、float 累加的应该是 `cublasGemmBatchedEx`(文档目录里有这一节,正文没有核对) | 第 g 组的指针指到子矩阵的起点、`lda` 取 C 就是这里的取法(这一条是从文档的定义推出来的,不是原话)。strided-batched 那一族做不到:相邻两组起点的差不是常数。 |
 | `layer3_half.linear_grad` | cuBLASLt 的 epilogue `CUBLASLT_EPILOGUE_DRELU_BGRAD`("Apply independently ReLu and Bias gradient to matmul output") | 都是一次出 ReLU 的梯度和 bias 的梯度。cuBLASLt 是在一次矩阵乘的输出上做,ReLU 的掩码另给一个输入;这里是两个反向矩阵乘之前单独一遍,掩码用前向的输出。文档没写它的 bias 梯度是在掩码之前还是之后求的;这里是之后。 |
 | 反向的起点乘 2¹⁴,参数的梯度再除回去 | `torch.amp.GradScaler` | 去掉了动态的部分:不检查梯度里有没有 inf、NaN,不跳过这一步,也不调整缩放的倍数。 |
 
@@ -521,6 +525,7 @@ him be imagined that the guardians of the law. And if he who does
 - 拆 K:什么时候拆(只对单个矩阵乘、K 能被 8 整除、输出不超过 48 个块时),拆出来的结果和 float64 参照比、和不拆的比。
 - 融合的 `Linear` 和不融合的比:输出、half 副本、每个梯度逐位相同,包括 ReLU 的输入是 NaN、±inf 的情况;训练 GPT 每一步的 loss 两种做法逐位相同。
 - 反向里合并过的 kernel(一次读 16 行的按列求和、`Linear` 反向的第一遍、不写 dy·x̂ 的 LayerNorm 反向、残差处的加法):随机 float 时和它们取代的 kernel 逐位比,小整数时和 numpy 比,行数不整除 16、256,带哨兵尾巴,连发 100 次,输出用缓存里带旧数据的 buffer;梯度缩放的那一除只落在求和的最后一轮。第 4 层的六个开关各自改变了发射的 kernel,梯度一位都不变,全开、全关训练每一步的 loss 逐位相同。
+- 注意力合成一个运算之后的新 kernel(带行距的批量矩阵乘、打分并进 softmax、只写 half 的 softmax 和 LayerNorm、几次合成一次的那几个):每个都和它取代的那串旧 kernel(拆头、矩阵乘、softmax、并头、转 half)逐位比,输入夹 NaN、±inf、±0,形状含 T = 1、17、跨过 64 和 256 的边、D = 5、65,带哨兵尾巴,写进 `[B·T × C]` 的那几个只发一组时别的头的列一格都不能动;连发 100 次,输出用缓存里带旧数据的 buffer。第 4 层的五个开关各自改变了发射的 kernel、梯度一位都不变;合成的注意力和一步步做的比,输出和每个梯度逐位相同,包括同一个参数用了两次、残差就是输入、某些输入不要梯度、输入另有用处、`no_grad()` 这些接法。
 - 整个 GPT 在 half 下的 loss 和每个参数的梯度,和一份在同样位置舍入成 half 的 float64 MLX 参照对拍。这是一致性判据,不是严格的舍入误差界。
 - 缓存分配器:从缓存拿出来的 buffer 先整块填满 0xFF 再交出去,MNIST、GPT(`naive` 和 half)、强化学习的结果都要和关掉缓存时逐位相同。漏写了输出的 kernel,这样就藏不住。
 
@@ -922,7 +927,7 @@ MTL_DEBUG_LAYER=1 python3 -m pytest tests -q
 - **`test_autograd.py`** 梯度和一份 numpy 手写的版本对拍,装了 MLX 的话再和 MLX 对拍;还测计算图的生命周期、内存,以及一次简短的训练。
 - **`test_cuda_dialect.py`** 测垫片:每条翻译规则、文件开头的 CUDA 写法在 GPU 上跑、每一种拒绝。
 - **`test_transformer.py`** 测 GPT:kernel 和 numpy 对拍,各个运算和整个模型和 MLX 对拍,AdamW 和 numpy 对拍,还有因果性和内存(见 [GPT 怎么验证的](#gpt-怎么验证的))。
-- **`test_half.py`** 测混合精度:half 的矩阵乘 kernel 和 `Linear` 的 epilogue kernel 和 numpy 对拍,第 3 层的接口、拆 K 和线程数,第 4 层的开关、什么时候拆 K、融合的 `Linear` 和不融合的比、half 副本只转一次、梯度缩放、反向里合并过的 kernel 和六个开关,整个小 GPT 和 MLX 对拍,以及训练可复现、不漏显存(见 [GPT 怎么验证的](#gpt-怎么验证的))。
+- **`test_half.py`** 测混合精度:half 的矩阵乘 kernel 和 `Linear` 的 epilogue kernel 和 numpy 对拍,第 3 层的接口、拆 K 和线程数,第 4 层的开关、什么时候拆 K、融合的 `Linear` 和不融合的比、half 副本只转一次、梯度缩放、反向里合并过的 kernel 和六个开关、合成一个运算的注意力和它的五个开关,整个小 GPT 和 MLX 对拍,以及训练可复现、不漏显存(见 [GPT 怎么验证的](#gpt-怎么验证的))。
 - **`test_rl.py`** 测强化学习:每个 kernel 和 numpy 对拍、环境逐步对拍、带权交叉熵和 MLX 对拍、整个一次更新和独立参照对拍,还有能学会、可复现、内存,以及所有局都走满时梯度为 0(见[强化学习怎么验证的](#强化学习怎么验证的))。
 
 ## 重新生成图

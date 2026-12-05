@@ -8,6 +8,8 @@ GPT 里的 Linear 都经 linear(layer, x, relu, residual) 调:残差的加法、
 混合精度("half")时合成一次 launch(见 linear),别的后端就是 layer(x)、add、relu 分开做,和以前逐位相同。
 LayerNorm、位置嵌入的反向闭包在混合精度时把求和交给 layer4_half(逐位相同,读写少一些),并且认 backward() 给的两个提示
 (除回缩放的那一乘、汇合处已有的梯度,见 layer4_half.with_hints);别的后端照旧。
+混合精度时(第 5 版)Block 的整段注意力合成一个运算(fused_attention,做法在 layer4_half.attention),LayerNorm 的结果接着喂给
+矩阵乘时顺手写 half 副本(layer_norm 的 half_copy);两样都和不合并时逐位相同,layer4_half 里各有开关。
 
 和 PyTorch 不同的地方:
 * 词嵌入不是查表,而是 one-hot 乘嵌入表(见 GPT.__call__)。
@@ -94,11 +96,18 @@ def add_position(x, table, batch):
     return out
 
 
-def layer_norm(x, gamma, beta):
-    """x[rows × C] 每行标准化,再乘 gamma[C]、加 beta[C],对应 F.layer_norm(x, (C,), gamma, beta)(eps = 1e-5)。"""
+def layer_norm(x, gamma, beta, half_copy=False):
+    """x[rows × C] 每行标准化,再乘 gamma[C]、加 beta[C],对应 F.layer_norm(x, (C,), gamma, beta)(eps = 1e-5)。
+    half_copy=True 表示结果接下来要喂给矩阵乘(GPT 里 ln1 → q、k、v,ln2 → fc,ln_f → head):混合精度时(layer4_half 的
+    LN_HALF_COPY 开着)同一个 kernel 顺手写出 half 副本挂在结果的 _half 上,矩阵乘直接用它,省掉单独转一遍;和 linear 的
+    half_copy 同一套规矩,结果不进计算图(no_grad() 里)时不写不挂。数值和不写时逐位相同。"""
     _floats(x, gamma, beta)
     rows, cols = x.shape
-    y, mean, rstd = lt.layer_norm(x.buf, gamma.buf, beta.buf, rows, cols)
+    y16 = None
+    if half_copy and half.writes_ln_half() and _records((x, gamma, beta)):
+        y, mean, rstd, y16 = half.layer_norm(x.buf, gamma.buf, beta.buf, rows, cols)
+    else:
+        y, mean, rstd = lt.layer_norm(x.buf, gamma.buf, beta.buf, rows, cols)
 
     def backward(grad, unscale_for=None, pending=None):
         if half.half_backward():   # 混合精度:见 layer4_half.layer_norm_backward(逐位相同,少搬字节,并进 1/S 和汇合处的加法)
@@ -107,7 +116,10 @@ def layer_norm(x, gamma, beta):
             dx, dgamma, dbeta = lt.layer_norm_backward(x.buf, gamma.buf, mean, rstd, grad, rows, cols)
         return tuple(d if t.requires_grad else None for d, t in zip((dx, dgamma, dbeta), (x, gamma, beta)))
     half.with_hints(backward)
-    return _result(y, x.shape, (x, gamma, beta), backward)
+    out = _result(y, x.shape, (x, gamma, beta), backward)
+    if y16 is not None:
+        out._half = (out.buf, y16)   # 和 layer4_half._half 缓存的格式一样
+    return out
 
 
 def _permute0213(x, dims, shape):
@@ -179,6 +191,32 @@ def causal_softmax(x, scale):
     return _result(y, x.shape, (x,), backward)
 
 
+def fused_attention(h, batch, heads, layers, residual=None):
+    """混合精度时整段多头因果自注意力合成计算图里的一个运算(layer4_half 的 FUSE_ATTENTION):layers 是 (query, key, value, proj)
+    四个 Linear,结果是 residual + proj(注意力(q, k, v)),和 Block.attention 不合并时那一串运算(三个 linear、split_heads、bmm、
+    causal_softmax、bmm、merge_heads、带残差的 linear)算的是同样的数,前向、反向都逐位相同。中间量不建 Tensor,也不拆头、
+    并头:矩阵乘直接在 [B·T × C] 的排布上按头取子矩阵,只写下一步要的那一份(float 或 half)。做法见 layer4_half.attention。
+    PyTorch 的对照见 Block.attention(这里只是把同一串运算合成了一个节点)。"""
+    params = tuple(p for layer in layers for p in (layer.weight, layer.bias))
+    _floats(h, *params, *(() if residual is None else (residual,)))
+    rows, width = h.shape
+    T, D = rows // batch, width // heads
+    if rows != batch * T or width != heads * D:
+        raise ValueError(f"{h.shape} 拆不成 batch {batch}、{heads} 个头")
+    for W, b in zip(params[::2], params[1::2]):
+        if W.shape != (width, width) or b.shape != (width,):
+            raise ValueError(f"注意力的 Linear 要是 {width} → {width},收到 W {W.shape}、b {b.shape}")
+    if residual is not None and residual.shape != h.shape:
+        raise ValueError(f"residual {residual.shape} 和 h {h.shape} 形状不同")
+    parents = []   # 去重:同一个 Tensor 当了几个角色(比如 residual 就是 h)只算一个输入,见 layer4_half.attention
+    for t in ((residual,) if residual is not None else ()) + (h,) + params:
+        if all(t is not p for p in parents):
+            parents.append(t)
+    parents = tuple(parents)
+    out, backward = half.attention(h, residual, params, batch, heads, parents, _records(parents))
+    return _result(out, (rows, width), parents, backward)
+
+
 def one_hot(indices, classes):
     """整数编号 → [n × classes] 的 float32 one-hot,在主机上做好拷上 GPU(装数据,和 from_numpy 一样是同步点)。
     PyTorch 里是 F.one_hot(idx, classes).float(),在 GPU 上做。"""
@@ -199,8 +237,8 @@ class LayerNorm:
         self.gamma = Tensor.from_numpy(np.ones(width, np.float32), requires_grad=True)
         self.beta = Tensor.from_numpy(np.zeros(width, np.float32), requires_grad=True)
 
-    def __call__(self, x):
-        return layer_norm(x, self.gamma, self.beta)
+    def __call__(self, x, half_copy=False):
+        return layer_norm(x, self.gamma, self.beta, half_copy)
 
     def parameters(self):
         return [self.gamma, self.beta]
@@ -220,7 +258,10 @@ class Block:
 
     def attention(self, h, batch, residual=None):
         """多头因果自注意力。PyTorch 一句 F.scaled_dot_product_attention(q, k, v, is_causal=True) 的事,这里拆开写。
-        最后的输出投影顺手加上 residual(给了的话),即残差连接 x + 注意力(LN1(x)) 的那个加法。"""
+        最后的输出投影顺手加上 residual(给了的话),即残差连接 x + 注意力(LN1(x)) 的那个加法。
+        混合精度时(layer4_half.fuses_attention())整段合成一个运算(fused_attention),数值逐位相同。"""
+        if half.fuses_attention():
+            return fused_attention(h, batch, self.heads, (self.query, self.key, self.value, self.proj), residual)
         q, k, v = (split_heads(linear(f, h), batch, self.heads) for f in (self.query, self.key, self.value))
         scores = bmm(q, k, transpose_b=True)                       # (B·H, T, T)
         weights = causal_softmax(scores, 1.0 / math.sqrt(q.shape[2]))
@@ -228,9 +269,10 @@ class Block:
 
     def __call__(self, x, batch):
         """x = x + 注意力(LN1(x)),x = x + MLP(LN2(x))。两个残差的加法都并进各自最后那个 Linear(见 linear):
-        half 模式下和矩阵乘、bias 一起一次 launch 做完;fc 的 relu 同理,它的结果只喂给 out,所以顺手写 half 副本。"""
-        x = self.attention(self.ln1(x), batch, residual=x)
-        return linear(self.out, linear(self.fc, self.ln2(x), relu=True, half_copy=True), residual=x)
+        half 模式下和矩阵乘、bias 一起一次 launch 做完;fc 的 relu 同理,它的结果只喂给 out,所以顺手写 half 副本。
+        两个 LayerNorm 的结果都只喂给矩阵乘,同样顺手写 half 副本(见 layer_norm)。"""
+        x = self.attention(self.ln1(x, half_copy=True), batch, residual=x)
+        return linear(self.out, linear(self.fc, self.ln2(x, half_copy=True), relu=True, half_copy=True), residual=x)
 
     def parameters(self):
         mods = (self.ln1, self.query, self.key, self.value, self.proj, self.ln2, self.fc, self.out)
@@ -271,7 +313,7 @@ class GPT:
         x = add_position(x, self.position_table, batch)
         for block in self.blocks:
             x = block(x, batch)
-        return linear(self.head, self.ln_f(x))
+        return linear(self.head, self.ln_f(x, half_copy=True))
 
     def parameters(self):
         return ([self.token_table, self.position_table] + [p for b in self.blocks for p in b.parameters()]

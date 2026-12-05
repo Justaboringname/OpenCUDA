@@ -935,10 +935,11 @@ def test_host_write_to_reused_buffer_waits_for_pending_work(batch16, how):
 
 def _workloads():
     """毒化测试用的几样训练:MNIST 那样的 MLP 走 3 步 SGD;小 GPT 走 3 步 AdamW(naive 和 half 各一次,half 另有一次
-    batch 20,320 行:反向的按列求和要两轮,linear_grad 等的部分和、第二轮也拿到带旧数据的 buffer);
+    batch 20,320 行:反向的按列求和要两轮,linear_grad 等的部分和、第二轮也拿到带旧数据的 buffer),之后在 no_grad() 里
+    再前向一次(half 时是注意力节点只写 half 的路径);
     强化学习 2 次更新。返回每一步的 loss 和最后的全部参数。数据是随机的,不读 data/。"""
     from opencuda import layer4_half as half
-    from opencuda.layer4_autograd import Tensor, cross_entropy
+    from opencuda.layer4_autograd import Tensor, cross_entropy, no_grad
     from opencuda.layer4_nn import MLP, SGD
     from opencuda.layer4_rl import reinforce_loss, rollout
     from opencuda.layer4_transformer import GPT, AdamW
@@ -964,6 +965,8 @@ def _workloads():
                 loss.backward()
                 opt.step()
                 out.append(loss.numpy())
+            with no_grad():   # 评估(示例里验证集的做法):half 时走只写 half 的那几个 kernel(注意力节点的 no_grad 路径)
+                out.append(cross_entropy(gpt(idx), t).numpy())
             out += [p.numpy() for p in gpt.parameters()]
         finally:
             half.set_matmul(previous)

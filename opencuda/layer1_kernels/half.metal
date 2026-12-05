@@ -1,8 +1,9 @@
 // half.metal:混合精度训练用的矩阵乘。A、B 是 half,按 float 累加,C 是 float;可以带转置标志,可以一次算一批。
 // 第 4 层打开混合精度(layer4_half.set_matmul("half"))后,Linear 和注意力的矩阵乘、连同它们的反向,都走这里:
 // GPT 里 Linear 的前向是文件后半的 linear_half*(矩阵乘的结果在寄存器里加 bias、加残差、过 relu 再写出,见「Linear 的
-// epilogue」一节),其余是 matmul_half_*。文件最后一节是 half 路径反向里的按列求和(Linear 的 db 连同 relu 掩码、转 half
-// 一遍做完,LayerNorm 的 dγ、dβ,梯度缩放除回去的那一乘),见「反向的按列求和」。
+// epilogue」一节),其余是 matmul_half_*。「反向的按列求和」一节是 half 路径反向里的按列求和(Linear 的 db 连同 relu 掩码、
+// 转 half 一遍做完,LayerNorm 的 dγ、dβ,梯度缩放除回去的那一乘)。最后几节(第 5 版)是注意力合成一个节点用的:在
+// [B·T × C] 排布上按头取子矩阵的矩阵乘、只写 half 的 softmax 和 LayerNorm、打分并进 softmax、q/k/v 的几处一次做完。
 // 和阶梯第 7 级 matmul_mpp_half(matmul_mpp.metal)是同一个 Metal 4 的 matmul2d,配置一样;多出来的是转置和批量。
 // 要按 Metal 语言 4.0 编译。float → half 的转换不在这里,用 matmul_mpp.metal 的 float_to_half。
 //
@@ -136,7 +137,9 @@ kernel void matmul_half_tt(constant uint& batch [[buffer(0)]], constant uint& M 
 // 换算把 A、B 对调,cuBLAS 的 D 是这里 C 的转置,所以「D 的行」就是这里的列(输出特征),bias 正好每列一个。两处对不上:
 // 文档没写 beta·C 和 bias、relu 谁先谁后;同时写一份 half 的 C16 在 cuBLASLt 里没找到对应(RELU_AUX 写出的是 relu 的
 // 位掩码,不是一份副本)。
-template <bool BIAS, bool RES, bool RELU, bool H16>
+// F32 = false(只有 linear_half_bias_h16only 这样用):不写 float 的 C,只写 C16。注意力合成一个节点之后(见文件最后一节),
+// q、k、v 三个 Linear 的结果只喂给矩阵乘,float 那一份没人读。half(v) 和「写出 float 再 float_to_half」是同一个舍入,逐位相同。
+template <bool BIAS, bool RES, bool RELU, bool H16, bool F32 = true>
 static void linear_tile(uint M, uint N, uint K, device half* A, device half* B, device const float* bias,
                         device const float* res, device float* C, device half* C16, uint2 bid)
 {
@@ -163,7 +166,7 @@ static void linear_tile(uint M, uint N, uint K, device half* A, device half* B, 
         if (BIAS) v = v + bias[col];
         if (RES)  v = res[at] + v;
         if (RELU) v = fmax(v, 0.0f);
-        C[at] = v;
+        if (F32) C[at] = v;
         if (H16) C16[at] = half(v);
     }
 }
@@ -212,6 +215,24 @@ kernel void linear_half_bias_res_relu(LINEAR_DIMS, BIAS_ARG, device const float*
 kernel void linear_half_bias_res_relu_h16(LINEAR_DIMS, BIAS_ARG, device const float* res [[buffer(6)]],
                                           device float* C [[buffer(7)]], device half* C16 [[buffer(8)]], LINEAR_BID)
 { linear_tile<true, true, true, true>(M, N, K, A, B, bias, res, C, C16, bid); }
+// 只写 half 的那一个(参数里没有 C):注意力节点里 q、k、v 的 Linear 用。
+kernel void linear_half_bias_h16only(LINEAR_DIMS, BIAS_ARG, device half* C16 [[buffer(6)]], LINEAR_BID)
+{ linear_tile<true, false, false, true, false>(M, N, K, A, B, bias, nullptr, nullptr, C16, bid); }
+// 同一个输入 A 乘三套权重(q、k、v 三个 Linear 一次 launch,layer4_half 的 FUSE_QKV):grid 的第三维是第几套,
+// 每套和单独发一次 linear_half_bias_h16only 一模一样(同样的块、同样的 matmul2d),结果逐位相同,只是少发两次 launch。
+kernel void linear_half_bias_h16only_x3(constant uint& M [[buffer(0)]], constant uint& N [[buffer(1)]], constant uint& K [[buffer(2)]],
+                                        device half* A [[buffer(3)]], device half* B0 [[buffer(4)]], device half* B1 [[buffer(5)]],
+                                        device half* B2 [[buffer(6)]], device const float* bias0 [[buffer(7)]],
+                                        device const float* bias1 [[buffer(8)]], device const float* bias2 [[buffer(9)]],
+                                        device half* C0 [[buffer(10)]], device half* C1 [[buffer(11)]], device half* C2 [[buffer(12)]],
+                                        uint3 bid [[threadgroup_position_in_grid]])
+{
+    if (bid.z >= 3) return;   // 多发的:整组返回
+    device half* B = bid.z == 0 ? B0 : bid.z == 1 ? B1 : B2;
+    device const float* bias = bid.z == 0 ? bias0 : bid.z == 1 ? bias1 : bias2;
+    device half* C16 = bid.z == 0 ? C0 : bid.z == 1 ? C1 : C2;
+    linear_tile<true, false, false, true, false>(M, N, K, A, B, bias, nullptr, nullptr, C16, bid.xy);
+}
 
 // out = s·x,一个线程一个元素。混合精度的反向从「loss 的梯度 = S」起步,参数拿到梯度时乘 1/S 换回来
 // (见 layer4_half.py)。S 是 2 的幂,所以乘法是精确的,除非结果小到 float 的非规格化数。CUDA kernel 里是同样的一行
@@ -422,9 +443,11 @@ kernel void layernorm_backward_res(LN_DX_ARGS, device const float* res [[buffer(
 // dC = res + A·Bᵀ(matmul_half_nt 的结果在寄存器里先加上 res 再写出,和上面 Linear 的 epilogue 同样的写法):Linear 反向的
 // dx = dC·Wᵀ 要累加到 x 已经收到的梯度上时(注意力里 q、k、v 三个 Linear 共用同一个输入),省掉单独那次 add。
 // A 是 M×K、B 存成 N×K(取转置)的 half,res、C 是 M×N 的 float。和 matmul_half_nt 写出 C、再 add(res, C) 逐位相同。
-kernel void matmul_half_nt_res(constant uint& M [[buffer(0)]], constant uint& N [[buffer(1)]], constant uint& K [[buffer(2)]],
-                               device half* A [[buffer(3)]], device half* B [[buffer(4)]], device const float* res [[buffer(5)]],
-                               device float* C [[buffer(6)]], uint2 bid [[threadgroup_position_in_grid]])
+// matmul_half_nt_h16only 是同一个写法的另一种 epilogue:不加 res、不写 float,只写 half 的 C16 = half(A·Bᵀ)(注意力节点里输出
+// 投影的反向 dx 只喂给后面两个矩阵乘,见文件最后一节),和 matmul_half_nt 写出 C、再 float_to_half 逐位相同。
+template <bool RES, bool F32>
+static void nt_epilogue_tile(uint M, uint N, uint K, device half* A, device half* B, device const float* res,
+                             device float* C, device half* C16, uint2 bid)
 {
     int row0 = int(bid.y) * TM, col0 = int(bid.x) * TN;
     if (row0 >= int(M) || col0 >= int(N)) return;   // 多发的:整组返回
@@ -445,6 +468,505 @@ kernel void matmul_half_nt_res(constant uint& M [[buffer(0)]], constant uint& N 
         uint row = uint(row0 + int(idx[1])), col = uint(col0 + int(idx[0]));
         if (row >= M || col >= N) continue;
         uint at = row * N + col;
-        C[at] = res[at] + acc[i];
+        if (F32) C[at] = RES ? res[at] + acc[i] : acc[i];
+        else     C16[at] = half(acc[i]);
     }
 }
+
+kernel void matmul_half_nt_res(constant uint& M [[buffer(0)]], constant uint& N [[buffer(1)]], constant uint& K [[buffer(2)]],
+                               device half* A [[buffer(3)]], device half* B [[buffer(4)]], device const float* res [[buffer(5)]],
+                               device float* C [[buffer(6)]], uint2 bid [[threadgroup_position_in_grid]])
+{ nt_epilogue_tile<true, true>(M, N, K, A, B, res, C, nullptr, bid); }
+
+kernel void matmul_half_nt_h16only(constant uint& M [[buffer(0)]], constant uint& N [[buffer(1)]], constant uint& K [[buffer(2)]],
+                                   device half* A [[buffer(3)]], device half* B [[buffer(4)]], device half* C16 [[buffer(5)]],
+                                   uint2 bid [[threadgroup_position_in_grid]])
+{ nt_epilogue_tile<false, false>(M, N, K, A, B, nullptr, nullptr, C16, bid); }
+
+// ---------------------------------------------------------------- 注意力合成一个节点(attention_*、causal_softmax_*、layernorm_forward_h16)
+//
+// half 模式下第 4 层把整段注意力(q、k、v 三个 Linear → 打分 → 因果 softmax → 乘 v → 输出投影加残差)合成计算图里的一个节点
+// (layer4_half.attention),中间量不建 Tensor,也不再拆头、并头:q、k、v 的 Linear 只写 half(linear_half_bias_h16only),
+// 留在 [B·T × C](C = H·D)的排布里;注意力的矩阵乘直接在这个排布上按头取子矩阵。第 g = b·H + h 组(第 b 条序列的第 h 个头)
+// 是从第 b·T 行、第 h·D 列起的 T 行 D 列,行距 C:元素 (i, j) 在 (b·T + i)·C + h·D + j(head_offset 算起点)。
+// matmul2d 的张量用「指针 + extents + 行距」构造:tensor_inline(p, dextents(D, T), array<int32_t, 2>{1, C}),第 0 维(列)
+// 步长 1、第 1 维(行)步长 C。头文件没写 matmul2d 收不收带行距的张量,下面几条是实测钉住的:开发时(2026-12-04,M5 Max)
+// 四种矩阵乘在 13 个形状上(含 T = 1、17、65、257、300,D = 1、5、7、33、65、128,B·H 到 384)和「先 permute 成 (n, T, D)
+// 紧挨着存、再用上面的 matmul_half_*」逐位相同,输出后面的哨兵没被动;tests/test_half.py 每次都比。时间也一样(L 配置
+// n = 384、T = 256、D = 64:打分 417 对 428 µs,nn 244 对 244,tn 214 对 215)。
+//
+// 六次矩阵乘(n = B·H 组,每组 T×T 或 T×D;转置不搬数据,见文件开头):
+//   前向 打分   S_g = Q_g·K_gᵀ             attention_nt         两个输入都是带行距的子矩阵,输出 (n, T, T) 紧挨着存的 float
+//        输出   O_g = P16_g·V_g            attention_nn_h16only P16 是 softmax 写出的 (n, T, T) half;只写 half,直接写进
+//                                                              [B·T × C](并头之后的排布,只喂给输出投影)
+//   反向 dP_g = dO_g·V_gᵀ                  attention_nt         同打分
+//        dV_g = P16_gᵀ·dO_g                attention_tn         float 写进 [B·T × C](V 的 Linear 反向要 float:db 是按列和)
+//        dQ_g = dS16_g·K_g                 attention_nn         同上
+//        dK_g = dS16_gᵀ·Q_g                attention_tn         同上
+// float 输出用 matmul2d 直接写带行距的 device 张量(和 cooperative_tensor 再逐格写相比,S 配置 8.6 对 19.5 µs);只写 half 的
+// 那个只能走 cooperative_tensor(和上面 Linear 的 epilogue 同样写法)。直接写的那几个 shader 校验看不到(matmul2d 自己的写入
+// 它不覆盖),越界写到别的头的列上也不会出 buffer:测试里只发一组,别的头的列和行尾都填哨兵,确认一个都没被动。
+// 参数都是 (n, H, T, D, A, B, C),grid = (列块, 行块, 组),每组 128 个线程;多发的整组返回。下标是 uint,要求 n·T·T、B·T·C
+// 都小于 2³²,代码里没查。
+//
+// softmax:causal_softmax_h16 和 attention.metal 的 causal_softmax_forward 一字不差,只是每格算出的 v 写两份:float 的 y(反向
+// 要用)和 half 的 y16(两次矩阵乘要用),等于原来「写出 y、再 float_to_half」;causal_softmax_h16only 是 no_grad() 里用的,
+// 只写 y16。causal_softmax_backward_h16only 同样照抄 causal_softmax_backward,只写 half 的 dx(它只喂给 dQ、dK 两个矩阵乘)。
+// layernorm_forward_h16 照抄 layernorm.metal 的 layernorm_forward,另写 half 的 y16(LayerNorm 的结果接着喂给矩阵乘时用:ln1 →
+// q、k、v,ln2 → fc,ln_f → head)。表达式和语句的分法都不能改:「乘完再加」写在一句里时编译器会合成 FMA(比如
+// s += exp(scale·x - m)、dot += y·dy、γ·x̂ + β),原 kernel 怎么写这里就怎么写,两边合成得一样,结果才逐位相同。
+// 这几个按 Metal 4.0 编(本文件的编法),原来的按默认版本编;开发时在很宽的值域(到 ±3e38)、非规格化数、NaN、±inf 上
+// 和原 kernel 逐位比过,没有差别;tests/test_half.py 每次都比。
+//
+// CUDA 一侧:matmul2d 的四个没有对应的 kernel 写法(本文件在方言测试的跳过表里)。主机端的对应物是带指针数组的批量 GEMM:
+// cublasSgemmBatched 的 Aarray、Barray、Carray 是「arrays of pointers to matrices」,lda 是「Leading dimension of two-dimensional
+// array used to store each matrix A[i]」(2026-12-04 对着 cuBLAS 文档核过),由这两条定义推出:第 g 组的指针取子矩阵的起点、lda = C 就是
+// 这里的取法(推出来的,不是原话);half 输入、float 累加的应该是 cublasGemmBatchedEx(文档目录里有,正文这次没核)。strided-batched 那一族不行:相邻两组的
+// 起点差(同一序列里差 D,跨序列差 T·C - (H-1)·D)不是常数。softmax、LayerNorm 的 CUDA 写法和 attention.metal、layernorm.metal
+// 头部的一样,只是最后那个循环把 v 先算进变量,再 y[...] = v; y16[...] = __float2half(v);(没有逐位对过)。
+
+static inline uint head_offset(uint g, uint H, uint T, uint D) { return (g / H) * T * (H * D) + (g % H) * D; }
+
+#define ATTN_ARGS constant uint& n [[buffer(0)]], constant uint& H [[buffer(1)]], constant uint& T [[buffer(2)]], \
+                  constant uint& D [[buffer(3)]], device half* A [[buffer(4)]], device half* B [[buffer(5)]]
+#define ATTN_BID  uint3 bid [[threadgroup_position_in_grid]]
+
+// C_g = A_g·B_gᵀ:A_g、B_g 都是 [B·T × C] 里第 g 组的子矩阵(T 行 D 列,行距 C),C 是 (n, T, T) 紧挨着存的 float。
+kernel void attention_nt(ATTN_ARGS, device float* C [[buffer(6)]], ATTN_BID)
+{
+    int row0 = int(bid.y) * TM, col0 = int(bid.x) * TN;
+    if (bid.z >= n || row0 >= int(T) || col0 >= int(T)) return;   // 多发的:整组返回
+    using E = dextents<int32_t, 2>;
+    int ld = int(H * D);
+    uint off = head_offset(bid.z, H, T, D);
+    tensor<device half,  E, tensor_inline> tA(A + off, E(D, T), array<int32_t, 2>{1, ld});
+    tensor<device half,  E, tensor_inline> tB(B + off, E(D, T), array<int32_t, 2>{1, ld});   // 存成 T 行 D 列,取转置
+    tensor<device float, E, tensor_inline> tC(C + bid.z * T * T, E(T, T));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, true);
+    matmul2d<desc, execution_simdgroups<SIMDGROUPS>> op;
+    auto a = tA.slice(0, row0);
+    auto b = tB.slice(0, col0);
+    auto c = tC.slice(col0, row0);
+    op.run(a, b, c);                   // 本组 128 个线程都要走到这里
+}
+
+// C_g = op(A_g)·B_g,写进 [B·T × C] 里第 g 组的子矩阵:A 是 (n, T, T) 紧挨着存的 half(TA 时取第 g 块的转置),B_g 是 [B·T × C]
+// 里第 g 组的子矩阵(T 行 D 列,行距 C)。H16ONLY 时只写 half 的 C16(走 cooperative_tensor 逐格写),否则 matmul2d 直接写 float
+// 的 C(带行距的张量)。
+template <bool TA, bool H16ONLY>
+static void attention_mix_tile(uint n, uint H, uint T, uint D, device half* A, device half* B, device float* C,
+                               device half* C16, uint3 bid)
+{
+    int row0 = int(bid.y) * TM, col0 = int(bid.x) * TN;
+    if (bid.z >= n || row0 >= int(T) || col0 >= int(D)) return;   // 多发的:整组返回
+    using E = dextents<int32_t, 2>;
+    int ld = int(H * D);
+    uint off = head_offset(bid.z, H, T, D);
+    tensor<device half, E, tensor_inline> tA(A + bid.z * T * T, E(T, T));
+    tensor<device half, E, tensor_inline> tB(B + off, E(D, T), array<int32_t, 2>{1, ld});   // K = T 行、N = D 列
+    constexpr auto desc = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), TA, false);
+    matmul2d<desc, execution_simdgroups<SIMDGROUPS>> op;
+    auto a = TA ? tA.slice(row0, 0) : tA.slice(0, row0);
+    auto b = tB.slice(col0, 0);
+    if (!H16ONLY) {
+        tensor<device float, E, tensor_inline> tC(C + off, E(D, T), array<int32_t, 2>{1, ld});
+        auto c = tC.slice(col0, row0);
+        op.run(a, b, c);
+        return;
+    }
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    op.run(a, b, acc);
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto idx = acc.get_multidimensional_index(i);   // [0] 是列,[1] 是行(块内)
+        uint row = uint(row0 + int(idx[1])), col = uint(col0 + int(idx[0]));
+        if (row >= T || col >= D) continue;             // 边上的块:落在这一组之外的格子不写
+        C16[off + row * uint(ld) + col] = half(acc[i]);
+    }
+}
+
+kernel void attention_nn(ATTN_ARGS, device float* C [[buffer(6)]], ATTN_BID)
+{ attention_mix_tile<false, false>(n, H, T, D, A, B, C, nullptr, bid); }
+kernel void attention_tn(ATTN_ARGS, device float* C [[buffer(6)]], ATTN_BID)
+{ attention_mix_tile<true, false>(n, H, T, D, A, B, C, nullptr, bid); }
+kernel void attention_nn_h16only(ATTN_ARGS, device half* C16 [[buffer(6)]], ATTN_BID)
+{ attention_mix_tile<false, true>(n, H, T, D, A, B, nullptr, C16, bid); }
+
+// 因果 softmax 的前向,和 attention.metal 的 causal_softmax_forward 一字不差(一个线程一行,第 r 行只看 j ≤ r % cols),
+// 每格的值写 float 的 y(F32 时)和 half 的 y16。
+template <bool F32>
+static void softmax_rows(uint rows, uint cols, float scale, device const float* x, device float* y, device half* y16, uint r)
+{
+    if (r >= rows) return;
+    uint last = r % cols;
+    device const float* xr = x + r * cols;
+    float m = scale * xr[0];
+    for (uint j = 1; j <= last; ++j) m = fmax(m, scale * xr[j]);
+    float s = 0.0f;
+    for (uint j = 0; j <= last; ++j) s += exp(scale * xr[j] - m);
+    for (uint j = 0; j < cols; ++j) {
+        float v = j <= last ? exp(scale * xr[j] - m) / s : 0.0f;
+        if (F32) y[r * cols + j] = v;
+        y16[r * cols + j] = half(v);
+    }
+}
+
+kernel void causal_softmax_h16(constant uint& rows [[buffer(0)]], constant uint& cols [[buffer(1)]],
+                               constant float& scale [[buffer(2)]], device const float* x [[buffer(3)]],
+                               device float* y [[buffer(4)]], device half* y16 [[buffer(5)]],
+                               uint r [[thread_position_in_grid]])
+{ softmax_rows<true>(rows, cols, scale, x, y, y16, r); }
+kernel void causal_softmax_h16only(constant uint& rows [[buffer(0)]], constant uint& cols [[buffer(1)]],
+                                   constant float& scale [[buffer(2)]], device const float* x [[buffer(3)]],
+                                   device half* y16 [[buffer(4)]], uint r [[thread_position_in_grid]])
+{ softmax_rows<false>(rows, cols, scale, x, nullptr, y16, r); }
+
+// 因果 softmax 的反向,和 causal_softmax_backward 一字不差,dx 只写 half。
+kernel void causal_softmax_backward_h16only(constant uint&      rows  [[buffer(0)]],
+                                            constant uint&      cols  [[buffer(1)]],
+                                            constant float&     scale [[buffer(2)]],
+                                            device const float* y     [[buffer(3)]],
+                                            device const float* dy    [[buffer(4)]],
+                                            device half*        dx16  [[buffer(5)]],
+                                            uint r [[thread_position_in_grid]])
+{
+    if (r >= rows) return;
+    uint last = r % cols;
+    float dot = 0.0f;
+    for (uint j = 0; j <= last; ++j) dot += y[r * cols + j] * dy[r * cols + j];
+    for (uint j = 0; j < cols; ++j) {
+        float v = j <= last ? scale * y[r * cols + j] * (dy[r * cols + j] - dot) : 0.0f;
+        dx16[r * cols + j] = half(v);
+    }
+}
+
+// LayerNorm 的前向,和 layernorm.metal 的 layernorm_forward 一字不差(ε 同样是 1e-5),另写 half 的 y16。
+constant constexpr float LN_EPS = 1e-5f;
+kernel void layernorm_forward_h16(constant uint&      rows  [[buffer(0)]],
+                                  constant uint&      cols  [[buffer(1)]],
+                                  device const float* x     [[buffer(2)]],
+                                  device const float* gamma [[buffer(3)]],
+                                  device const float* beta  [[buffer(4)]],
+                                  device float*       y     [[buffer(5)]],
+                                  device float*       mean  [[buffer(6)]],
+                                  device float*       rstd  [[buffer(7)]],
+                                  device half*        y16   [[buffer(8)]],
+                                  uint r [[thread_position_in_grid]])
+{
+    if (r >= rows) return;
+    device const float* xr = x + r * cols;
+    float mu = 0.0f;
+    for (uint j = 0; j < cols; ++j) mu += xr[j];
+    mu = mu / (float)cols;
+    float var = 0.0f;
+    for (uint j = 0; j < cols; ++j) var += (xr[j] - mu) * (xr[j] - mu);
+    float rs = 1.0f / sqrt(var / (float)cols + LN_EPS);
+    for (uint j = 0; j < cols; ++j) {
+        float v = gamma[j] * ((xr[j] - mu) * rs) + beta[j];
+        y[r * cols + j] = v;
+        y16[r * cols + j] = half(v);
+    }
+    mean[r] = mu;
+    rstd[r] = rs;
+}
+
+// 四块一样大的 float 一次转成 half(注意力节点的 Wq、Wk、Wv、Wo,layer4_half 的 FUSE_QKV):第 i 个线程转第 i / n 块的第 i % n 个,
+// 和 matmul_mpp.metal 的 float_to_half 同一个转换(舍入到最近、一样近取偶),逐位相同,只是四次 launch 变一次。参数是叶子,
+// 每次前向现转(不缓存,规矩见 layer4_half._half)。等价的 CUDA 写法(没有逐位对过):
+//   __global__ void float_to_half_x4(unsigned int n, const float* x0, const float* x1, const float* x2, const float* x3,
+//                                    __half* y0, __half* y1, __half* y2, __half* y3)
+//   {
+//       unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+//       if (i >= 4 * n) return;
+//       unsigned int which = i / n, k = i % n;
+//       const float* x = which == 0 ? x0 : which == 1 ? x1 : which == 2 ? x2 : x3;
+//       __half* y = which == 0 ? y0 : which == 1 ? y1 : which == 2 ? y2 : y3;
+//       y[k] = __float2half(x[k]);
+//   }
+//   float_to_half_x4<<<(4 * n + 255) / 256, 256>>>(n, d_x0, d_x1, d_x2, d_x3, d_y0, d_y1, d_y2, d_y3);
+kernel void float_to_half_x4(constant uint&      n  [[buffer(0)]],
+                             device const float* x0 [[buffer(1)]], device const float* x1 [[buffer(2)]],
+                             device const float* x2 [[buffer(3)]], device const float* x3 [[buffer(4)]],
+                             device half*        y0 [[buffer(5)]], device half*        y1 [[buffer(6)]],
+                             device half*        y2 [[buffer(7)]], device half*        y3 [[buffer(8)]],
+                             uint i [[thread_position_in_grid]])
+{
+    if (i >= 4 * n) return;
+    uint which = i / n, k = i % n;
+    device const float* x = which == 0 ? x0 : which == 1 ? x1 : which == 2 ? x2 : x3;
+    device half* y = which == 0 ? y0 : which == 1 ? y1 : which == 2 ? y2 : y3;
+    y[k] = half(x[k]);
+}
+
+// ---------------------------------------------------------------- 打分并进 softmax(attention_softmax*,layer4_half 的 FUSE_SCORES)
+//
+// 上一节的做法里,打分 S = Q·Kᵀ 写出一整块 float (n, T, T)(L 配置每层 100 MB),softmax 再读回来;反向的 dP = dO·Vᵀ 也是写一块、
+// softmax 的反向读一块。这两处每层各多搬约 200 MB,而这两个矩阵乘本身很便宜(K = D)。这里把矩阵乘并进 softmax:一个
+// threadgroup 管一组的 64 行,沿列一块块(64 列)现算 S 或 dP,用完就扔,不写出去。对角线上的那一块(最后一块)算一次、结果
+// 一直留在寄存器里(hold);其余的块每一遍现算一次(前向三遍,反向两遍;矩阵乘便宜,搬字节贵)。
+//
+// 逐位相同的要求:softmax 的 max、Σ exp、Σ y·dy 都是「一个线程顺着 j = 0, 1, … 加一整行」,加法的顺序一变末位就变。所以
+// 按行的那一步照原样一个线程管一行(64 个线程,另外 64 个等着):矩阵乘的结果先放进 threadgroup 内存(64 × 65 个 float,
+// 多一列错开 bank),那 64 个线程再顺着 j 读、照原来的写法加(先读 16 个进寄存器再按顺序加,和 column_sum_scale 一样,
+// 顺序不变)。只和每格自己有关的那几步(前向的 scale·s、exp(scale·s - max),写 y = exp(scale·s - max)/sum,写
+// dS = scale·y·(dP - dot))不用排队,128 个线程从 cooperative_tensor 各算各的。反向的 y·dP 不能先乘好:原 kernel 把它和加法
+// 写在一句里(可能合成 FMA),所以 dP 原样放进 threadgroup 内存,乘加由管这一行的线程照原句做。式子和语句的分法照抄
+// causal_softmax_forward / causal_softmax_backward。同一块算几遍结果都一样(同一个 matmul2d、同一块输入);和上一节
+// attention_nt 写出来再读的那份也逐位相同(cooperative_tensor 和直接写 device 张量的结果一样,tests/test_half.py 比)。
+//
+// 第 r 行(组内第 i 行)只看 j ≤ i:列块 cb 的起点 cb·64 大于这一行块的最后一行时整块都被遮住,不算矩阵乘,直接写 0。
+// 前向三遍:① 求每行的 max,② 求 Σ exp(scale·s - max),③ 写 y(F32 时)和 y16;反向两遍:① 求每行的 dot = Σ y·dP(y 从
+// 前向写出的 float P 里读),② 写 dS16。grid = (1, 行块, 组),每组 128 个线程(matmul2d 要 4 个 SIMD-group)。
+// 快不快看形状(2026-12-04,M5 Max,n = 384,连发 40 次的平均):T = 256、D = 64 时前向 819 µs,分开做(attention_nt 加
+// causal_softmax_h16)1,287;T = 512 时 1,502 对 2,904;T = 128 时 248 对 205、T = 64 时 70 对 39,反而慢(按行的那一步只有
+// 64 个线程、一块块之间要等 barrier,短的行藏不住延迟)。试过把 threadgroup 内存按 16 列分段放(多放几个 threadgroup),更慢。
+// 端到端(只开 FUSE_ATTENTION 对再开 FUSE_SCORES,同一进程交替量 3 轮,set_isolate_large 关 / 开):L +10.3% / +9.9%,
+// M -0.7% / -0.2%,S +1.5% / +0.9%(S 受发射次数限制,每层少两次 launch 抵掉了)。M 的损失在量的误差附近,所以不按形状分开,
+// 一律用它;形状再小、T 再短的模型上可能变慢。
+// 没有 CUDA 的 kernel 写法(用到 matmul2d)。思路和 FlashAttention 一样是「不写出打分矩阵」,但 FlashAttention 用在线 softmax
+// (边算边改 max 和分母),加法的顺序和这里不同,做不到和分开算逐位相同,这里不用。
+
+constant constexpr uint SROW = 65;   // threadgroup 内存里一行 65 个 float(64 列 + 1,错开 bank)
+
+// 第 cb 个列块(64 列)的 S(或 dP):这 64 行的 A 乘 B 的第 cb·64 列起的那几行的转置,结果留在 acc 里(每个线程拿着其中几格)。
+#define TILE_RUN(acc, tB, cb)                                                                       \
+    {                                                                                               \
+        auto b = tB.slice(0, int(cb) * TN);                                                         \
+        for (uint16_t e = 0; e < acc.get_capacity(); ++e)                                           \
+            if (acc.is_valid_element(e)) acc[e] = 0.0f;                                             \
+        op.run(a, b, acc);                                                                          \
+    }
+
+template <bool F32>
+static void attention_softmax_rows(uint n, uint H, uint T, uint D, float scale, device half* Q, device half* K,
+                                   device float* y, device half* y16, threadgroup float* S, threadgroup float* stats,
+                                   uint3 bid, uint tid)
+{
+    int row0 = int(bid.y) * TM;
+    if (bid.x != 0 || bid.z >= n || row0 >= int(T)) return;   // 多发的(grid 的 x 只要 1):整组返回
+    using E = dextents<int32_t, 2>;
+    int ld = int(H * D);
+    uint off = head_offset(bid.z, H, T, D);
+    tensor<device half, E, tensor_inline> tQ(Q + off, E(D, T), array<int32_t, 2>{1, ld});
+    tensor<device half, E, tensor_inline> tK(K + off, E(D, T), array<int32_t, 2>{1, ld});   // 存成 T 行 D 列,取转置
+    constexpr auto desc = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, true);
+    matmul2d<desc, execution_simdgroups<SIMDGROUPS>> op;
+    auto a = tQ.slice(0, row0);
+    auto b0 = tK.slice(0, 0);
+    // last 是最后一个(对角线上的)列块,它的结果三遍都留在 hold 里不重算;其余列块每遍在 tmp 里现算
+    auto hold = op.get_destination_cooperative_tensor<decltype(a), decltype(b0), float>();
+    auto tmp = op.get_destination_cooperative_tensor<decltype(a), decltype(b0), float>();
+    uint blocks = bid.y + 1, last = bid.y;             // 没被整块遮住的列块:0 … bid.y
+    uint i = uint(row0) + tid;                         // tid < 64 的线程管组内第 i 行,只看 j ≤ i
+    bool mine = tid < uint(TM) && i < T;
+    device half* y16g = y16 + bid.z * T * T;
+    device float* yg = y + bid.z * T * T;
+    float m = 0.0f, s = 0.0f;
+    // ① max、② Σ exp:每格要加进去的那个数(① scale·s,② exp(scale·s - max))只和这一格有关,128 个线程从 cooperative_tensor
+    // 各算各的、放进 threadgroup 内存;按行顺着 j 的那一步(fmax、+=)才由一个线程管一行,顺序照 causal_softmax_forward。
+    for (uint pass = 0; pass < 2; ++pass) {
+        if (pass == 1) {                               // 第二遍要每行的 max
+            if (mine) stats[tid] = m;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint cb = 0; cb < blocks; ++cb) {
+            thread auto& acc = cb == last ? hold : tmp;
+            if (pass == 0 || cb != last) TILE_RUN(acc, tK, cb)
+            for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+                if (!acc.is_valid_element(e)) continue;
+                auto idx = acc.get_multidimensional_index(e);
+                uint r = uint(idx[1]), c = uint(idx[0]);
+                S[r * SROW + c] = pass == 0 ? scale * acc[e] : exp(scale * acc[e] - stats[r]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (mine) {
+                uint count = min(uint(TN), i + 1 - cb * TN);   // 这一块里 j ≤ i 的那几列(cb ≤ bid.y,所以至少 1)
+                threadgroup const float* Sr = S + tid * SROW;
+                uint jj = 0;
+                if (pass == 0 && cb == 0) { m = Sr[0]; jj = 1; }   // 第 0 列:m 从它起步,和原 kernel 一样
+                for (; jj + U <= count; jj += U) {             // 先读 16 个进寄存器,再按 j 从小到大加(顺序不变)
+                    float v[U];
+                    for (uint k = 0; k < U; ++k) v[k] = Sr[jj + k];
+                    for (uint k = 0; k < U; ++k) {
+                        if (pass == 0) m = fmax(m, v[k]);
+                        else           s += v[k];
+                    }
+                }
+                for (; jj < count; ++jj) {
+                    if (pass == 0) m = fmax(m, Sr[jj]);
+                    else           s += Sr[jj];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);   // 下一块要覆盖 S
+        }
+    }
+    if (mine) stats[TM + tid] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint cb = 0; cb < blocks; ++cb) {             // ③ 写:每格只和自己有关,128 个线程各写各的
+        thread auto& acc = cb == last ? hold : tmp;
+        if (cb != last) TILE_RUN(acc, tK, cb)
+        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+            if (!acc.is_valid_element(e)) continue;
+            auto idx = acc.get_multidimensional_index(e);
+            uint r = uint(idx[1]), row = uint(row0) + r, j = cb * TN + uint(idx[0]);
+            if (row >= T || j >= T) continue;
+            float v = j <= row ? exp(scale * acc[e] - stats[r]) / stats[TM + r] : 0.0f;
+            if (F32) yg[row * T + j] = v;
+            y16g[row * T + j] = half(v);
+        }
+    }
+    uint rows = min(uint(TM), T - uint(row0));
+    for (uint r = 0; r < rows; ++r)                    // 整块被遮住的列(j ≥ blocks·64):写 0
+        for (uint j = blocks * TN + tid; j < T; j += 128) {
+            if (F32) yg[(uint(row0) + r) * T + j] = 0.0f;
+            y16g[(uint(row0) + r) * T + j] = half(0.0f);
+        }
+}
+
+kernel void attention_softmax(ATTN_ARGS, constant float& scale [[buffer(6)]], device float* y [[buffer(7)]],
+                              device half* y16 [[buffer(8)]], ATTN_BID, uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float S[TM * SROW];
+    threadgroup float stats[2 * TM];
+    attention_softmax_rows<true>(n, H, T, D, scale, A, B, y, y16, S, stats, bid, tid);
+}
+kernel void attention_softmax_h16only(ATTN_ARGS, constant float& scale [[buffer(6)]], device half* y16 [[buffer(7)]],
+                                      ATTN_BID, uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float S[TM * SROW];
+    threadgroup float stats[2 * TM];
+    attention_softmax_rows<false>(n, H, T, D, scale, A, B, nullptr, y16, S, stats, bid, tid);
+}
+
+// 反向:dP = dO·Vᵀ 一块块现算,dS16 = half(scale·y·(dP - dot)),dot = Σ_j y·dP(顺着 j 加,照 causal_softmax_backward)。
+// A 是 dO、B 是 V(都是 [B·T × C] 里的子矩阵),y 是前向写出的 float P((n, T, T)),dS16 是 (n, T, T) 的 half。
+// 「y·dP 加进 dot」写在一句里(和原 kernel 一样,可能合成 FMA),所以不能先由 128 个线程各自乘好:dP 原样放进 threadgroup 内存。
+kernel void attention_softmax_backward(ATTN_ARGS, constant float& scale [[buffer(6)]], device const float* y [[buffer(7)]],
+                                       device half* dS16 [[buffer(8)]], ATTN_BID, uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float S[TM * SROW];
+    threadgroup float stats[TM];
+    int row0 = int(bid.y) * TM;
+    if (bid.x != 0 || bid.z >= n || row0 >= int(T)) return;   // 多发的(grid 的 x 只要 1):整组返回
+    using E = dextents<int32_t, 2>;
+    int ld = int(H * D);
+    uint off = head_offset(bid.z, H, T, D);
+    tensor<device half, E, tensor_inline> tO(A + off, E(D, T), array<int32_t, 2>{1, ld});
+    tensor<device half, E, tensor_inline> tV(B + off, E(D, T), array<int32_t, 2>{1, ld});
+    constexpr auto desc = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, true);
+    matmul2d<desc, execution_simdgroups<SIMDGROUPS>> op;
+    auto a = tO.slice(0, row0);
+    auto b0 = tV.slice(0, 0);
+    auto hold = op.get_destination_cooperative_tensor<decltype(a), decltype(b0), float>();   // 对角线上那一块,两遍都用
+    auto tmp = op.get_destination_cooperative_tensor<decltype(a), decltype(b0), float>();
+    uint blocks = bid.y + 1, last = bid.y;
+    uint i = uint(row0) + tid;
+    bool mine = tid < uint(TM) && i < T;
+    device const float* yg = y + bid.z * T * T;
+    device half* dg = dS16 + bid.z * T * T;
+    float dot = 0.0f;
+    for (uint cb = 0; cb < blocks; ++cb) {             // ① dot,照 causal_softmax_backward 的顺序
+        thread auto& acc = cb == last ? hold : tmp;
+        TILE_RUN(acc, tV, cb)
+        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+            if (!acc.is_valid_element(e)) continue;
+            auto idx = acc.get_multidimensional_index(e);
+            S[uint(idx[1]) * SROW + uint(idx[0])] = acc[e];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (mine) {
+            uint count = min(uint(TN), i + 1 - cb * TN);
+            threadgroup const float* Sr = S + tid * SROW;
+            device const float* yr = yg + i * T + cb * TN;
+            uint jj = 0;
+            for (; jj + U <= count; jj += U) {                 // 先读 16 对,再按 j 从小到大加(和原 kernel 同一句,顺序不变)
+                float yv[U], pv[U];
+                for (uint k = 0; k < U; ++k) { yv[k] = yr[jj + k]; pv[k] = Sr[jj + k]; }
+                for (uint k = 0; k < U; ++k) dot += yv[k] * pv[k];
+            }
+            for (; jj < count; ++jj)
+                dot += yr[jj] * Sr[jj];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (mine) stats[tid] = dot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint cb = 0; cb < blocks; ++cb) {             // ② 写 dS16
+        thread auto& acc = cb == last ? hold : tmp;
+        if (cb != last) TILE_RUN(acc, tV, cb)
+        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+            if (!acc.is_valid_element(e)) continue;
+            auto idx = acc.get_multidimensional_index(e);
+            uint r = uint(idx[1]), row = uint(row0) + r, j = cb * TN + uint(idx[0]);
+            if (row >= T || j >= T) continue;
+            float v = j <= row ? scale * yg[row * T + j] * (acc[e] - stats[r]) : 0.0f;
+            dg[row * T + j] = half(v);
+        }
+    }
+    uint rows = min(uint(TM), T - uint(row0));
+    for (uint r = 0; r < rows; ++r)                    // 整块被遮住的列:写 0
+        for (uint j = blocks * TN + tid; j < T; j += 128)
+            dg[(uint(row0) + r) * T + j] = half(0.0f);
+}
+
+// ---------------------------------------------------------------- q、k、v 三路的 dx 一次加完(matmul_half_nt_sum3*,layer4_half 的 FUSE_DX)
+//
+// 注意力节点的反向里,h 从 v、k、q 三个 Linear 收到的梯度原来是一条链:dx_v = g_v·Wvᵀ(写出 float)→ dx_k = dx_v + g_k·Wkᵀ
+// (matmul_half_nt_res 读回 dx_v、再写)→ dx_q = dx_k + g_q·Wqᵀ。这里一个 kernel 做完:三个 matmul2d 依次算进 cooperative_tensor,
+// 在寄存器里按同样的先后加((res + v) + k) + q,只写一次。三次加法和原来是同样的 float 加法、同样的顺序(res、链上前一个总在
+// 左边),逐位相同;L 配置每层少写读约 100 MB、少两次 launch。A_i 是 M×K 的 half,B_i 存成 N×K(取转置),res、C 是 M×N 的 float。
+// 两个 cooperative_tensor 来自同一个 matmul2d,类型一样,第 e 格对应同一个 (行, 列)。没有 CUDA 的 kernel 写法(用到 matmul2d);
+// cuBLAS 里是三次 gemm 都取 beta = 1、写进同一个 C(第一次 beta 看有没有 res)。
+template <bool RES>
+static void nt_sum3_tile(uint M, uint N, uint K, device half* A0, device half* A1, device half* A2, device half* B0,
+                         device half* B1, device half* B2, device const float* res, device float* C, uint2 bid)
+{
+    int row0 = int(bid.y) * TM, col0 = int(bid.x) * TN;
+    if (row0 >= int(M) || col0 >= int(N)) return;   // 多发的:整组返回
+    using E = dextents<int32_t, 2>;
+    tensor<device half, E, tensor_inline> tA0(A0, E(K, M)), tA1(A1, E(K, M)), tA2(A2, E(K, M));
+    tensor<device half, E, tensor_inline> tB0(B0, E(K, N)), tB1(B1, E(K, N)), tB2(B2, E(K, N));   // 存成 N 行 K 列,取转置
+    constexpr auto desc = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, true);
+    matmul2d<desc, execution_simdgroups<SIMDGROUPS>> op;
+    auto a0 = tA0.slice(0, row0), a1 = tA1.slice(0, row0), a2 = tA2.slice(0, row0);
+    auto b0 = tB0.slice(0, col0), b1 = tB1.slice(0, col0), b2 = tB2.slice(0, col0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    auto part = op.get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    op.run(a0, b0, acc);                               // 本组 128 个线程都要走到这里
+    if (RES) {
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            auto idx = acc.get_multidimensional_index(i);   // [0] 是列,[1] 是行(块内)
+            uint row = uint(row0 + int(idx[1])), col = uint(col0 + int(idx[0]));
+            if (row < M && col < N) acc[i] = res[row * N + col] + acc[i];
+        }
+    }
+    for (uint16_t i = 0; i < part.get_capacity(); ++i)
+        if (part.is_valid_element(i)) part[i] = 0.0f;
+    op.run(a1, b1, part);
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = acc[i] + part[i];
+    for (uint16_t i = 0; i < part.get_capacity(); ++i)
+        if (part.is_valid_element(i)) part[i] = 0.0f;
+    op.run(a2, b2, part);
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto idx = acc.get_multidimensional_index(i);
+        uint row = uint(row0 + int(idx[1])), col = uint(col0 + int(idx[0]));
+        if (row >= M || col >= N) continue;
+        C[row * N + col] = acc[i] + part[i];
+    }
+}
+
+#define SUM3_ARGS constant uint& M [[buffer(0)]], constant uint& N [[buffer(1)]], constant uint& K [[buffer(2)]], \
+                  device half* A0 [[buffer(3)]], device half* A1 [[buffer(4)]], device half* A2 [[buffer(5)]], \
+                  device half* B0 [[buffer(6)]], device half* B1 [[buffer(7)]], device half* B2 [[buffer(8)]]
+kernel void matmul_half_nt_sum3(SUM3_ARGS, device float* C [[buffer(9)]], uint2 bid [[threadgroup_position_in_grid]])
+{ nt_sum3_tile<false>(M, N, K, A0, A1, A2, B0, B1, B2, nullptr, C, bid); }
+kernel void matmul_half_nt_sum3_res(SUM3_ARGS, device const float* res [[buffer(9)]], device float* C [[buffer(10)]],
+                                    uint2 bid [[threadgroup_position_in_grid]])
+{ nt_sum3_tile<true>(M, N, K, A0, A1, A2, B0, B1, B2, res, C, bid); }

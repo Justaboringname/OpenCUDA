@@ -196,7 +196,8 @@ SKIPPED = {
     "matmul_mpp.metal": "头部只有 cuBLASDx 的示意,只拼了描述 GEMM 的运算符,不是完整的 kernel;"
                         "float_to_half 的 CUDA 写法只有一行表达式 y[i] = __float2half(x[i]),也不是完整的 kernel",
     "half.metal": "混合精度的矩阵乘用 Metal 4 的 matmul2d 和 half 类型,CUDA 一侧没有对应的 kernel 写法(主机端的对应物"
-                  "cublasGemmStridedBatchedEx 写在 layer3_half.matmul 里);同文件的 scale 很简单,对拍在 tests/test_half.py",
+                  "cublasGemmStridedBatchedEx 写在 layer3_half.matmul 里);同文件的 scale、linear_grad、float_to_half_x4 和只写 half 的"
+                  "softmax、LayerNorm 只在各自那一节的注释里写了 CUDA(用到 __half,不在子集里),没有逐位对过,对拍在 tests/test_half.py",
 }
 # 片段里没有自己那条 <<<>>> 的 kernel,沿用同一文件里哪个 kernel 的发射参数(它们管的元素个数相同)
 BORROWED_LAUNCH = {"mul": "add", "relu": "add", "relu_backward": "add", "fill": "add",

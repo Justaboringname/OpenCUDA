@@ -9,6 +9,11 @@
 反向用的三样(见 half.metal 的「反向的按列求和」一节):column_sum(和 layer3_blas.column_sum 逐位相同,只是读得快,
 最后一轮可以顺手乘梯度缩放的 1/S)、linear_grad(Linear 反向的第一遍:relu 掩码、转 half、db 的第一轮一遍做完)、
 layer_norm_backward(dγ、dβ 不经过写出的 dy·x̂)。
+注意力合成一个节点(第 5 版,第 4 层的 layer4_half.attention)用的几样,见文件最后一节和 half.metal 的最后几节:
+attention_scores / attention_mix(直接在 [B·T × C] 排布上按头取子矩阵的批量矩阵乘,不拆头并头)、causal_softmax /
+causal_softmax_backward / layer_norm(和 layer3_transformer 的同名函数逐位相同,另写或只写 half)、attention_softmax /
+attention_softmax_backward(打分并进 softmax)、to_half_x4、linear_x3、matmul_nt_sum3(几次合成一次 launch);
+linear 的 float_out = False、matmul 的 half_out = True 是只写 half 的两种。
 输出照常 rt.malloc;它会复用缓存里的旧 buffer(见第 2 层的 empty_cache),所以每个函数都把输出整块写满。
 """
 import numpy as np
@@ -31,6 +36,18 @@ def to_half(x, n):
     out = rt.malloc(2 * n)
     _kernel("matmul_mpp.metal", "float_to_half").launch(_blocks(n), _BLOCK, np.uint32(n), x, out)
     return out
+
+
+def to_half_x4(xs, n):
+    """四块各 n 个 float32 一次转成 half,返回四块新的 buffer,和分别 to_half 逐位相同(half.metal 的 float_to_half_x4)。
+    注意力节点的四个权重(layer4_half 的 FUSE_QKV)用它:四次 launch 变一次。"""
+    if len(xs) != 4:
+        raise ValueError(f"to_half_x4 要正好四块,收到 {len(xs)} 块")
+    for i, x in enumerate(xs):
+        _need(x, n, f"x{i}")
+    outs = [rt.malloc(2 * n) for _ in range(4)]
+    _kernel("half.metal", "float_to_half_x4").launch(_blocks(4 * n), _BLOCK, np.uint32(n), *xs, *outs)
+    return outs
 
 
 def scale(x, n, s):
@@ -134,7 +151,7 @@ def _need_half(buf, count, what):
         raise ValueError(f"{what} 应该有 {count} 个 half({2 * count} 字节),这块 buffer 只有 {buf.nbytes} 字节")
 
 
-def matmul(a, b, batch, M, N, K, trans_a=False, trans_b=False, split=1, scale=1.0, fast=True, residual=None):
+def matmul(a, b, batch, M, N, K, trans_a=False, trans_b=False, split=1, scale=1.0, fast=True, residual=None, half_out=False):
     """一批矩阵乘 C[g] = op(A[g])·op(B[g]),g = 0 … batch-1。A、B 是 half(to_half 转好的),返回新的 float32
     [batch×M×N]。op(A) 是 M×K:trans_a 时 A 的每组存成 K×M,取它的转置;B 同理。各组紧挨着存,和
     layer3_transformer.bmm 一样;batch = 1 就是普通的矩阵乘。转置不搬数据,交给 matmul2d 的转置标志(见 half.metal)。
@@ -163,9 +180,21 @@ def matmul(a, b, batch, M, N, K, trans_a=False, trans_b=False, split=1, scale=1.
     在矩阵乘的 epilogue 里加(half.metal 的 matmul_half_nt_res),和 layer3_blas.add(residual, C) 逐位相同。
     对应 cuBLAS 的 gemm 取 beta = 1、C 事先放 residual(cublas<t>gemm 的文档:C = α·op(A)·op(B) + β·C;cuBLAS 原地
     写回 C,这里写到新 buffer)。
+
+    half_out 同样只用于 batch = 1、不 trans_a、trans_b、不带 residual、不拆 K:不写 float,返回新的 half [M×N] = half(A·Bᵀ)
+    (half.metal 的 matmul_half_nt_h16only,和写出 float 再 to_half 逐位相同)。注意力节点里输出投影的反向 dx 只喂给后面的
+    矩阵乘,用它。(cuBLAS 里 C 取 half 的组合这次没有对着文档核,不写对照。)
     """
     _need_half(a, batch * M * K, "A")
     _need_half(b, batch * K * N, "B")
+    if half_out:
+        if batch != 1 or trans_a or not trans_b or split != 1 or residual is not None:
+            raise ValueError(f"只写 half 只支持 batch = 1、不 trans_a、trans_b、不拆 K、不带 residual,收到 batch {batch}、"
+                             f"trans_a {trans_a}、trans_b {trans_b}、段数 {split}、residual {residual is not None}")
+        c16 = rt.malloc(2 * M * N)
+        _kernel("half.metal", "matmul_half_nt_h16only").launch((_blocks(N, 64), _blocks(M, 64)), _SIMDGROUPS_4,
+                                                               *(np.uint32(v) for v in (M, N, K)), a, b, c16)
+        return c16
     if residual is not None:
         if batch != 1 or trans_a or not trans_b or split != 1:
             raise ValueError(f"带 residual 只支持 batch = 1、不 trans_a、trans_b、不拆 K,收到 batch {batch}、"
@@ -191,7 +220,7 @@ def matmul(a, b, batch, M, N, K, trans_a=False, trans_b=False, split=1, scale=1.
     return c
 
 
-def linear(a, b, M, N, K, bias=None, residual=None, relu=False, half_out=False):
+def linear(a, b, M, N, K, bias=None, residual=None, relu=False, half_out=False, float_out=True):
     """C = act(A·B + bias + residual),一次 launch:A 是 M×K、B 是 K×N 的 half;bias 是 float32 [N],广播到每一行;
     residual 是 float32 [M×N];relu 时 act 是 max(·, 0)(relu 在残差之后)。bias、residual 给 None 就不加。返回
     (C, C16):C 是新的 float32 [M×N];half_out 时 C16 是同时写出的 C 的 half 副本(和 to_half(C) 逐位相同),否则 None。
@@ -201,13 +230,23 @@ def linear(a, b, M, N, K, bias=None, residual=None, relu=False, half_out=False):
     对应 cuBLASLt 的 cublasLtMatmul(它算 D = alpha*(A*B) + beta*(C),C、D 可以是两块):bias 是 CUBLASLT_EPILOGUE_BIAS
     (bias 由 CUBLASLT_MATMUL_DESC_BIAS_POINTER 给),bias 加 relu 是 CUBLASLT_EPILOGUE_RELU_BIAS,残差是 beta = 1、C 传残差。
     行主序照 matmul 的换算 A、B 对调,cuBLAS 的 D 是这里 C 的转置,文档说 bias 的长度等于「D 的行数」,也就是这里的 N。
-    文档没写 beta·C 和 bias、relu 的先后;C16 在 cuBLASLt 里没找到对应。"""
+    文档没写 beta·C 和 bias、relu 的先后;C16 在 cuBLASLt 里没找到对应。
+
+    float_out = False 时不写 float 的 C,只写 C16,返回 (None, C16):注意力节点里 q、k、v 的 Linear(结果只喂给矩阵乘)用,
+    kernel 是 linear_half_bias_h16only,只做了「带 bias、不带残差、不过 relu」这一种,别的组合报错。"""
     _need_half(a, M * K, "A")
     _need_half(b, K * N, "B")
     if bias is not None:
         _need(bias, N, "bias")
     if residual is not None:
         _need(residual, M * N, "residual")
+    if not float_out:
+        if bias is None or residual is not None or relu:
+            raise ValueError("只写 half 的 linear 只做了带 bias、不带残差、不过 relu 的那一种")
+        c16 = rt.malloc(2 * M * N)
+        _kernel("half.metal", "linear_half_bias_h16only").launch((_blocks(N, 64), _blocks(M, 64)), _SIMDGROUPS_4,
+                                                                 *(np.uint32(v) for v in (M, N, K)), a, b, bias, c16)
+        return None, c16
     c = rt.malloc(4 * M * N)
     c16 = rt.malloc(2 * M * N) if half_out else None
     name = "linear_half" + "_bias" * (bias is not None) + "_res" * (residual is not None) + "_relu" * relu + "_h16" * half_out
@@ -216,3 +255,156 @@ def linear(a, b, M, N, K, bias=None, residual=None, relu=False, half_out=False):
     _kernel("half.metal", name).launch((_blocks(N, 64), _blocks(M, 64)), _SIMDGROUPS_4,
                                        *(np.uint32(v) for v in (M, N, K)), *args)
     return c, c16
+
+
+def linear_x3(a, bs, biases, M, N, K):
+    """同一个 A(half,M×K)乘三套 (B, bias):返回三块新的 half [M×N],第 i 块 = half(A·B_i + bias_i),和分别调
+    linear(a, B_i, …, bias=bias_i, float_out=False) 逐位相同,只发一次 launch(half.metal 的 linear_half_bias_h16only_x3,
+    grid 的第三维是第几套)。注意力节点的 q、k、v(layer4_half 的 FUSE_QKV)用它。主机端最接近的是带指针数组的批量 GEMM
+    (见 attention_scores),三组的 A 指针相同;bias 和只写 half 的 epilogue 没有对照。"""
+    if len(bs) != 3 or len(biases) != 3:
+        raise ValueError("linear_x3 要正好三套 B 和 bias")
+    _need_half(a, M * K, "A")
+    for i, (b, bias) in enumerate(zip(bs, biases)):
+        _need_half(b, K * N, f"B{i}")
+        _need(bias, N, f"bias{i}")
+    outs = [rt.malloc(2 * M * N) for _ in range(3)]
+    _kernel("half.metal", "linear_half_bias_h16only_x3").launch((_blocks(N, 64), _blocks(M, 64), 3), _SIMDGROUPS_4,
+                                                                *(np.uint32(v) for v in (M, N, K)), a, *bs, *biases, *outs)
+    return outs
+
+
+# ---------------------------------------------------------------- 注意力合成一个节点要的几样(见 half.metal 最后一节)
+
+def _heads(batch, heads, T, D):
+    """注意力的几个函数共用的检查:返回 (组数 n = B·H, 每行的宽 C = H·D)。"""
+    if min(batch, heads, T, D) < 1:
+        raise ValueError(f"batch {batch}、heads {heads}、T {T}、D {D} 都要至少是 1")
+    return batch * heads, heads * D
+
+
+def attention_scores(a, b, batch, heads, T, D):
+    """n = B·H 组 C_g = A_g·B_gᵀ:A、B 是 half 的 [B·T × C](C = H·D,q、k 的 Linear 写出的排布,不拆头),第 g = b·H + h 组
+    是从第 b·T 行、第 h·D 列起的 T 行 D 列(行距 C),直接在这个排布上取,不搬数据。返回新的 float (n, T, T),各组紧挨着存。
+    前向的打分 Q·Kᵀ 和反向的 dP = dO·Vᵀ 都是它。和「先拆头(permute 成 (n, T, D))、再 matmul(…, trans_b=True)」逐位相同。
+    对应 cuBLAS 的带指针数组的批量 GEMM(cublasSgemmBatched 一族,第 g 组的指针指到子矩阵的起点、lda = C,这一条是从文档的
+    定义推出来的;half 输入、float 累加的应该是 cublasGemmBatchedEx,文档正文没有核对,见 half.metal 最后一节)。"""
+    n, C = _heads(batch, heads, T, D)
+    _need_half(a, batch * T * C, "A")
+    _need_half(b, batch * T * C, "B")
+    c = rt.malloc(4 * n * T * T)
+    # 每组 128 个线程(4 个 SIMD-group),和 matmul 一样
+    _kernel("half.metal", "attention_nt").launch((_blocks(T, 64), _blocks(T, 64), n), _SIMDGROUPS_4,
+                                                 *(np.uint32(v) for v in (n, heads, T, D)), a, b, c)
+    return c
+
+
+def attention_mix(p, b, batch, heads, T, D, trans_a=False, half_out=False):
+    """n 组 C_g = op(P_g)·B_g,结果写进 [B·T × C] 的排布(第 g 组写到从第 b·T 行、第 h·D 列起的 T 行 D 列,也就是并头之后的
+    位置,不再单独 permute):P 是 (n, T, T) 紧挨着存的 half(softmax 的权重或 dscores),trans_a 时取每组的转置;B 是 half 的
+    [B·T × C],第 g 组同样直接取子矩阵。返回新的 [B·T × C]:half_out 时只写 half(前向的 P·V,只喂给输出投影),否则 float
+    (反向的 dV = Pᵀ·dO、dQ = dS·K、dK = dSᵀ·Q,接着给 Linear 的反向)。和「拆头、matmul、并头(再 to_half)」逐位相同。
+    对应同上。"""
+    n, C = _heads(batch, heads, T, D)
+    _need_half(p, n * T * T, "P")
+    _need_half(b, batch * T * C, "B")
+    if half_out and trans_a:
+        raise ValueError("只写 half 的只做了不转置的那一种(前向的 P·V)")
+    out = rt.malloc((2 if half_out else 4) * batch * T * C)
+    name = "attention_nn_h16only" if half_out else "attention_tn" if trans_a else "attention_nn"
+    _kernel("half.metal", name).launch((_blocks(D, 64), _blocks(T, 64), n), _SIMDGROUPS_4,
+                                       *(np.uint32(v) for v in (n, heads, T, D)), p, b, out)
+    return out
+
+
+def causal_softmax(x, rows, cols, scale, keep_float=True):
+    """layer3_transformer.causal_softmax 的 half 路径版本:同样的 kernel 写法(逐位相同),每格另写一份 half。返回新的
+    (y, y16):y 是 float [rows×cols](反向要用;keep_float = False 时不写,返回 None,no_grad() 里用),y16 是它的 half 副本
+    (喂给后面的矩阵乘)。对照见 layer3_transformer.causal_softmax。"""
+    _need(x, rows * cols, "x")
+    y16 = rt.malloc(2 * rows * cols)
+    if keep_float:
+        y = rt.malloc(4 * rows * cols)
+        _kernel("half.metal", "causal_softmax_h16").launch(_blocks(rows), _BLOCK, np.uint32(rows), np.uint32(cols),
+                                                           np.float32(scale), x, y, y16)
+        return y, y16
+    _kernel("half.metal", "causal_softmax_h16only").launch(_blocks(rows), _BLOCK, np.uint32(rows), np.uint32(cols),
+                                                           np.float32(scale), x, y16)
+    return None, y16
+
+
+def causal_softmax_backward(y, dy, rows, cols, scale):
+    """layer3_transformer.causal_softmax_backward 的 half 路径版本:同样的写法,dx 只写 half(它只喂给 dQ、dK 两个矩阵乘),
+    返回新的 half [rows×cols],和那边的结果再 to_half 逐位相同。对照见那个函数(cudnnSoftmaxBackward,alpha = scale)。"""
+    _need(y, rows * cols, "y")
+    _need(dy, rows * cols, "dy")
+    dx16 = rt.malloc(2 * rows * cols)
+    _kernel("half.metal", "causal_softmax_backward_h16only").launch(
+        _blocks(rows), _BLOCK, np.uint32(rows), np.uint32(cols), np.float32(scale), y, dy, dx16)
+    return dx16
+
+
+def layer_norm(x, gamma, beta, rows, cols):
+    """layer3_transformer.layer_norm 的 half 路径版本,多返回一份 y 的 half 副本:(y, mean, rstd, y16),前三样和那边逐位相同,
+    y16 和 to_half(y) 逐位相同。LayerNorm 的结果接着喂给矩阵乘时用(同一个 kernel 顺手写,省掉单独转 half 的那一遍)。
+    对照见那个函数(torch.native_layer_norm)。"""
+    _need(x, rows * cols, "x")
+    _need(gamma, cols, "gamma")
+    _need(beta, cols, "beta")
+    y, mean, rstd, y16 = rt.malloc(4 * rows * cols), rt.malloc(4 * rows), rt.malloc(4 * rows), rt.malloc(2 * rows * cols)
+    _kernel("half.metal", "layernorm_forward_h16").launch(_blocks(rows), _BLOCK, np.uint32(rows), np.uint32(cols),
+                                                          x, gamma, beta, y, mean, rstd, y16)
+    return y, mean, rstd, y16
+
+
+def attention_softmax(q, k, batch, heads, T, D, scale, keep_float=True):
+    """打分并进 softmax:y = causal_softmax(Q·Kᵀ, scale) 一个 kernel 算完,打分矩阵不写出去(half.metal 的 attention_softmax,
+    沿列一块块现算、用完就扔;按行的 max、求和照 causal_softmax_forward 的顺序,结果逐位相同)。q、k 是 half 的 [B·T × C],
+    按头取子矩阵(见 attention_scores)。返回 (y, y16),和 causal_softmax(attention_scores(q, k, …), …) 逐位相同:keep_float
+    时 y 是 float (n, T, T)(反向要用),否则 None(no_grad() 里);y16 是它的 half 副本。layer4_half 的 FUSE_SCORES 用。"""
+    n, C = _heads(batch, heads, T, D)
+    _need_half(q, batch * T * C, "Q")
+    _need_half(k, batch * T * C, "K")
+    y16 = rt.malloc(2 * n * T * T)
+    y = rt.malloc(4 * n * T * T) if keep_float else None
+    name = "attention_softmax" if keep_float else "attention_softmax_h16only"
+    outs = [y, y16] if keep_float else [y16]
+    # 每组 128 个线程(4 个 SIMD-group);一组管一个头的 64 行
+    _kernel("half.metal", name).launch((1, _blocks(T, 64), n), _SIMDGROUPS_4, *(np.uint32(v) for v in (n, heads, T, D)),
+                                       q, k, np.float32(scale), *outs)
+    return y, y16
+
+
+def attention_softmax_backward(do, v, y, batch, heads, T, D, scale):
+    """softmax 的反向并进 dP = dO·Vᵀ:返回新的 half (n, T, T) 的 dS,和
+    causal_softmax_backward(y, attention_scores(do, v, …), …) 逐位相同,dP 不写出去(half.metal 的 attention_softmax_backward)。
+    do、v 是 half 的 [B·T × C],y 是前向的 float (n, T, T)。"""
+    n, C = _heads(batch, heads, T, D)
+    _need_half(do, batch * T * C, "dO")
+    _need_half(v, batch * T * C, "V")
+    _need(y, n * T * T, "y")
+    ds16 = rt.malloc(2 * n * T * T)
+    _kernel("half.metal", "attention_softmax_backward").launch((1, _blocks(T, 64), n), _SIMDGROUPS_4,
+                                                               *(np.uint32(v_) for v_ in (n, heads, T, D)), do, v,
+                                                               np.float32(scale), y, ds16)
+    return ds16
+
+
+def matmul_nt_sum3(as_, bs, M, N, K, residual=None):
+    """C = ((residual + A0·B0ᵀ) + A1·B1ᵀ) + A2·B2ᵀ(没有 residual 就从 A0·B0ᵀ 起),一次 launch(half.metal 的
+    matmul_half_nt_sum3[_res]):A_i 是 M×K 的 half,B_i 存成 N×K 的 half(取转置),residual、C 是 float [M×N]。和一个个算、
+    一个个加(matmul(…, trans_b=True) 再 matmul(…, trans_b=True, residual=上一个))逐位相同,只写一次。注意力节点的反向里
+    h 从 v、k、q 三路收到的梯度(layer4_half 的 FUSE_DX)用它。对应 cuBLAS:三次 gemm 写同一个 C,后两次 beta = 1。"""
+    if len(as_) != 3 or len(bs) != 3:
+        raise ValueError("matmul_nt_sum3 要正好三对 A、B")
+    for i, (a, b) in enumerate(zip(as_, bs)):
+        _need_half(a, M * K, f"A{i}")
+        _need_half(b, N * K, f"B{i}")
+    if residual is not None:
+        _need(residual, M * N, "residual")
+    c = rt.malloc(4 * M * N)
+    name = "matmul_half_nt_sum3" + "_res" * (residual is not None)
+    res = [] if residual is None else [residual]
+    _kernel("half.metal", name).launch((_blocks(N, 64), _blocks(M, 64)), _SIMDGROUPS_4, *(np.uint32(v) for v in (M, N, K)),
+                                       *as_, *bs, *res, c)
+    return c
