@@ -10,6 +10,8 @@ LayerNorm、位置嵌入的反向闭包在混合精度时把求和交给 layer4_
 (除回缩放的那一乘、汇合处已有的梯度,见 layer4_half.with_hints);别的后端照旧。
 混合精度时(第 5 版)Block 的整段注意力合成一个运算(fused_attention,做法在 layer4_half.attention),LayerNorm 的结果接着喂给
 矩阵乘时顺手写 half 副本(layer_norm 的 half_copy);两样都和不合并时逐位相同,layer4_half 里各有开关。
+第 7 版起 MLP 也合成一个运算(fused_mlp,做法在 layer4_half.mlp),注意力节点和 MLP 节点里几块中间量只存 half:这几样**不和不合并时
+逐位相同**(舍入成 half 的位置多了三处,差在哪、怎么验证的见 layer4_half 的模块说明「只存 half 的中间量」),四个开关全关时逐位相同。
 
 和 PyTorch 不同的地方:
 * 词嵌入不是查表,而是 one-hot 乘嵌入表(见 GPT.__call__)。
@@ -218,6 +220,29 @@ def fused_attention(h, batch, heads, layers, residual=None):
     return _result(out, (rows, width), parents, backward)
 
 
+def fused_mlp(h, layers, residual=None):
+    """混合精度时 MLP 合成计算图里的一个运算(layer4_half 的 FUSE_MLP,第 7 版):layers 是 (fc, out) 两个 Linear,结果是
+    residual + out(relu(fc(h))),和 Block 不合并时那两个融合的 linear(fc 带 relu、写 half 副本,out 带残差)算的是同样的前向。
+    fc 的输出只写 half(不建 Tensor),反向的 relu 掩码读这份 half;和不合并时差在哪(掩码按 half(y) > 0、HALF_DC 时 fc 的 bias
+    梯度由舍入成 half 的梯度求和)见 layer4_half.mlp。PyTorch 的对照见 Block(这里只是把同一串运算合成了一个节点)。"""
+    params = tuple(p for layer in layers for p in (layer.weight, layer.bias))
+    _floats(h, *params, *(() if residual is None else (residual,)))
+    W1, b1, W2, b2 = params
+    (rows, width), hidden = h.shape, W1.shape[1]
+    if W1.shape != (width, hidden) or b1.shape != (hidden,) or W2.shape != (hidden, width) or b2.shape != (width,):
+        raise ValueError(f"MLP 的两个 Linear 要是 {width} → H → {width},收到 W1 {W1.shape}、b1 {b1.shape}、"
+                         f"W2 {W2.shape}、b2 {b2.shape}")
+    if residual is not None and residual.shape != h.shape:
+        raise ValueError(f"residual {residual.shape} 和 h {h.shape} 形状不同")
+    parents = []   # 去重:同一个 Tensor 当了几个角色(比如 residual 就是 h)只算一个输入,见 layer4_half.mlp
+    for t in ((residual,) if residual is not None else ()) + (h,) + params:
+        if all(t is not p for p in parents):
+            parents.append(t)
+    parents = tuple(parents)
+    out, backward = half.mlp(h, residual, params, parents, _records(parents))
+    return _result(out, (rows, width), parents, backward)
+
+
 def one_hot(indices, classes):
     """整数编号 → [n × classes] 的 float32 one-hot,在主机上做好拷上 GPU(装数据,和 from_numpy 一样是同步点)。
     PyTorch 里是 F.one_hot(idx, classes).float(),在 GPU 上做。"""
@@ -271,8 +296,12 @@ class Block:
     def __call__(self, x, batch):
         """x = x + 注意力(LN1(x)),x = x + MLP(LN2(x))。两个残差的加法都并进各自最后那个 Linear(见 linear):
         half 模式下和矩阵乘、bias 一起一次 launch 做完;fc 的 relu 同理,它的结果只喂给 out,所以顺手写 half 副本。
-        两个 LayerNorm 的结果都只喂给矩阵乘,同样顺手写 half 副本(见 layer_norm)。"""
+        两个 LayerNorm 的结果都只喂给矩阵乘,同样顺手写 half 副本(见 layer_norm)。
+        混合精度时(第 7 版,layer4_half.fuses_mlp())整个 MLP 合成一个运算(fused_mlp):fc 的输出只写 half,数值上和不合并时差在
+        relu 的掩码按 half(y) > 0 判断、fc 的 bias 梯度由舍入成 half 的梯度求和(见 layer4_half.mlp)。"""
         x = self.attention(self.ln1(x, half_copy=True), batch, residual=x)
+        if half.fuses_mlp():
+            return fused_mlp(self.ln2(x, half_copy=True), (self.fc, self.out), residual=x)
         return linear(self.out, linear(self.fc, self.ln2(x, half_copy=True), relu=True, half_copy=True), residual=x)
 
     def parameters(self):

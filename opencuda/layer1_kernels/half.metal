@@ -5,6 +5,7 @@
 // 转 half 一遍做完,LayerNorm 的 dγ、dβ,梯度缩放除回去的那一乘);紧跟着的两节(第 6 版)是为了少发 launch:按列求和的
 // 几轮在一次 launch 里做完(*_once),注意力节点反向里形状相同的几份一次做(*_x4)。最后几节(第 5 版)是注意力合成一个节点用的:在
 // [B·T × C] 排布上按头取子矩阵的矩阵乘、只写 half 的 softmax 和 LayerNorm、打分并进 softmax、q/k/v 的几处一次做完。
+// 第 7 版(只存 half 的中间量)的 kernel 散在各节里、跟着它们的近亲写,总的说明在文件末尾「只存 half 的中间量」一节。
 // 和阶梯第 7 级 matmul_mpp_half(matmul_mpp.metal)是同一个 Metal 4 的 matmul2d,配置一样;多出来的是转置和批量。
 // 要按 Metal 语言 4.0 编译。float → half 的转换不在这里,用 matmul_mpp.metal 的 float_to_half。
 //
@@ -219,6 +220,11 @@ kernel void linear_half_bias_res_relu_h16(LINEAR_DIMS, BIAS_ARG, device const fl
 // 只写 half 的那一个(参数里没有 C):注意力节点里 q、k、v 的 Linear 用。
 kernel void linear_half_bias_h16only(LINEAR_DIMS, BIAS_ARG, device half* C16 [[buffer(6)]], LINEAR_BID)
 { linear_tile<true, false, false, true, false>(M, N, K, A, B, bias, nullptr, nullptr, C16, bid); }
+// 带 relu、只写 half(第 7 版,MLP 合成一个节点之后 fc 的前向,layer4_half 的 FUSE_MLP):fc 的输出只喂给 out 那个矩阵乘,反向的
+// relu 掩码也从这份 half 读(half(v) > 0 和 v > 0 只在 0 < v ≤ 2⁻²⁵ 时不同,见文件末尾「只存 half 的中间量」),float 那一份不写。
+// 和 linear_half_bias_relu_h16 写出的 C16 逐位相同。
+kernel void linear_half_bias_relu_h16only(LINEAR_DIMS, BIAS_ARG, device half* C16 [[buffer(6)]], LINEAR_BID)
+{ linear_tile<true, false, true, true, false>(M, N, K, A, B, bias, nullptr, nullptr, C16, bid); }
 // 同一个输入 A 乘三套权重(q、k、v 三个 Linear 一次 launch,layer4_half 的 FUSE_QKV):grid 的第三维是第几套,
 // 每套和单独发一次 linear_half_bias_h16only 一模一样(同样的块、同样的 matmul2d),结果逐位相同,只是少发两次 launch。
 kernel void linear_half_bias_h16only_x3(constant uint& M [[buffer(0)]], constant uint& N [[buffer(1)]], constant uint& K [[buffer(2)]],
@@ -303,8 +309,11 @@ constant constexpr uint U = 16;      // 一次先读 16 行进寄存器
 
 // 第 c 列从第 first 行加到第 end - 1 行(一段),返回这一段的和。in 是要按列加的数(Linear 反向时是 grad);RELU 时用 y > 0
 // 当掩码;GZ、H16 时把套过掩码的值写进 gz(float)、g16(half)。column_pass(一轮一段)和下面的 column_once(一次做完)都调它。
-template <bool RELU, bool GZ, bool H16>
-static float segment_sum(uint cols, uint first, uint end, uint c, device const float* in, device const float* y,
+// IT、YT 是 in、y 的元素类型(第 7 版):原来的 kernel 都取 float,和原来一字不差;IT = half 时读进来先转成 float(half → float 是精确的)
+// 再照原顺序加(column_sum_h16*:按列加只存 half 的梯度);YT = half 时掩码是 half(y) > 0(linear_grad_relu16*:MLP 节点里
+// fc 的输出只存 half,见 layer4_half 的 FUSE_MLP)。
+template <bool RELU, bool GZ, bool H16, typename IT, typename YT>
+static float segment_sum(uint cols, uint first, uint end, uint c, device const IT* in, device const YT* y,
                          device half* g16, device float* gz)
 {
     float acc = 0.0f;
@@ -313,8 +322,8 @@ static float segment_sum(uint cols, uint first, uint end, uint c, device const f
         float v[U];
         for (uint k = 0; k < U; ++k) {           // 先读:16 个读一起发出去
             uint at = (r + k) * cols + c;
-            v[k] = in[at];
-            if (RELU) v[k] = y[at] > 0.0f ? v[k] : 0.0f;
+            v[k] = float(in[at]);
+            if (RELU) v[k] = y[at] > YT(0) ? v[k] : 0.0f;
         }
         for (uint k = 0; k < U; ++k) {           // 再按行号从小到大加,顺序和一行行读时一样
             uint at = (r + k) * cols + c;
@@ -325,8 +334,8 @@ static float segment_sum(uint cols, uint first, uint end, uint c, device const f
     }
     for (; r < end; ++r) {                       // 不满 16 行的尾巴
         uint at = r * cols + c;
-        float v = in[at];
-        if (RELU) v = y[at] > 0.0f ? v : 0.0f;
+        float v = float(in[at]);
+        if (RELU) v = y[at] > YT(0) ? v : 0.0f;
         if (GZ)  gz[at] = v;
         if (H16) g16[at] = half(v);
         acc += v;
@@ -335,8 +344,8 @@ static float segment_sum(uint cols, uint first, uint end, uint c, device const f
 }
 
 // 第 i 个线程:第 i / cols 段、第 i % cols 列。out[i] 是这一段的和,s ≠ 1 时乘上 s。
-template <bool RELU, bool GZ, bool H16>
-static void column_pass(uint rows, uint cols, float s, device const float* in, device const float* y,
+template <bool RELU, bool GZ, bool H16, typename IT, typename YT>
+static void column_pass(uint rows, uint cols, float s, device const IT* in, device const YT* y,
                         device half* g16, device float* gz, device float* out, uint i)
 {
     uint segments = (rows + SEG - 1) / SEG;
@@ -344,7 +353,7 @@ static void column_pass(uint rows, uint cols, float s, device const float* in, d
     uint first = i / cols * SEG, c = i % cols;
     uint end = first + SEG;
     if (end > rows) end = rows;
-    float acc = segment_sum<RELU, GZ, H16>(cols, first, end, c, in, y, g16, gz);
+    float acc = segment_sum<RELU, GZ, H16, IT, YT>(cols, first, end, c, in, y, g16, gz);
     out[i] = s == 1.0f ? acc : acc * s;
 }
 
@@ -352,18 +361,24 @@ static void column_pass(uint rows, uint cols, float s, device const float* in, d
 #define PASS_I    uint i [[thread_position_in_grid]]
 // 按列求和的一轮,最后一轮可以顺手乘 s。和 column_sum 一样,第 3 层一轮轮调它。
 kernel void column_sum_scale(PASS_DIMS, device const float* in [[buffer(3)]], device float* out [[buffer(4)]], PASS_I)
-{ column_pass<false, false, false>(rows, cols, s, in, nullptr, nullptr, nullptr, out, i); }
+{ column_pass<false, false, false, float, float>(rows, cols, s, in, nullptr, nullptr, nullptr, out, i); }
 // Linear 反向的第一遍:不带 relu(只写 g16)、带 relu(读 y 当掩码)、带 relu 并写出 float 的 gz(残差那一路要)。
 kernel void linear_grad(PASS_DIMS, device const float* grad [[buffer(3)]], device half* g16 [[buffer(4)]],
                         device float* part [[buffer(5)]], PASS_I)
-{ column_pass<false, false, true>(rows, cols, s, grad, nullptr, g16, nullptr, part, i); }
+{ column_pass<false, false, true, float, float>(rows, cols, s, grad, nullptr, g16, nullptr, part, i); }
 kernel void linear_grad_relu(PASS_DIMS, device const float* grad [[buffer(3)]], device const float* y [[buffer(4)]],
                              device half* g16 [[buffer(5)]], device float* part [[buffer(6)]], PASS_I)
-{ column_pass<true, false, true>(rows, cols, s, grad, y, g16, nullptr, part, i); }
+{ column_pass<true, false, true, float, float>(rows, cols, s, grad, y, g16, nullptr, part, i); }
 kernel void linear_grad_relu_gz(PASS_DIMS, device const float* grad [[buffer(3)]], device const float* y [[buffer(4)]],
                                 device half* g16 [[buffer(5)]], device float* gz [[buffer(6)]], device float* part [[buffer(7)]],
                                 PASS_I)
-{ column_pass<true, true, true>(rows, cols, s, grad, y, g16, gz, part, i); }
+{ column_pass<true, true, true, float, float>(rows, cols, s, grad, y, g16, gz, part, i); }
+// 第 7 版(见文件末尾「只存 half 的中间量」一节):掩码读 half 的 y(linear_grad_relu16),按列加只存 half 的输入(column_sum_h16)。
+kernel void linear_grad_relu16(PASS_DIMS, device const float* grad [[buffer(3)]], device const half* y [[buffer(4)]],
+                               device half* g16 [[buffer(5)]], device float* part [[buffer(6)]], PASS_I)
+{ column_pass<true, false, true, float, half>(rows, cols, s, grad, y, g16, nullptr, part, i); }
+kernel void column_sum_h16(PASS_DIMS, device const half* in [[buffer(3)]], device float* out [[buffer(4)]], PASS_I)
+{ column_pass<false, false, false, half, float>(rows, cols, s, in, nullptr, nullptr, nullptr, out, i); }
 
 // LayerNorm 的 dγ、dβ 一段的和:第 c 列从第 first 行到第 end - 1 行,acc_g = Σ dy·x̂,acc_b = Σ dy。
 static void ln_segment_sums(uint cols, uint first, uint end, uint c, device const float* x, device const float* mean,
@@ -439,8 +454,8 @@ kernel void layernorm_param_grads(constant uint&      rows   [[buffer(0)]],
 
 constant constexpr uint ONCE_MAX = 1024;   // 一个 threadgroup 最多 1024 个线程,部分和一个线程一格
 
-template <bool RELU, bool GZ, bool H16>
-static void column_once(uint rows, uint cols, uint cpt, float s, device const float* in, device const float* y,
+template <bool RELU, bool GZ, bool H16, typename IT, typename YT>
+static void column_once(uint rows, uint cols, uint cpt, float s, device const IT* in, device const YT* y,
                         device half* g16, device float* gz, device float* out, threadgroup float* part, uint t, uint tg)
 {
     uint segments = (rows + SEG - 1) / SEG;
@@ -449,7 +464,7 @@ static void column_once(uint rows, uint cols, uint cpt, float s, device const fl
     if (seg < segments && c < cols) {
         uint first = seg * SEG, end = first + SEG;
         if (end > rows) end = rows;
-        acc = segment_sum<RELU, GZ, H16>(cols, first, end, c, in, y, g16, gz);
+        acc = segment_sum<RELU, GZ, H16, IT, YT>(cols, first, end, c, in, y, g16, gz);
     }
     part[t] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -470,27 +485,39 @@ static void column_once(uint rows, uint cols, uint cpt, float s, device const fl
 kernel void column_sum_once(ONCE_DIMS, device const float* in [[buffer(4)]], device float* out [[buffer(5)]], ONCE_IDS)
 {
     threadgroup float part[ONCE_MAX];
-    column_once<false, false, false>(rows, cols, cpt, s, in, nullptr, nullptr, nullptr, out, part, t, tg);
+    column_once<false, false, false, float, float>(rows, cols, cpt, s, in, nullptr, nullptr, nullptr, out, part, t, tg);
 }
 // Linear 反向的第一遍连同 db 的全部求和:和 linear_grad、linear_grad_relu、linear_grad_relu_gz 一样写 g16(和 gz),db 直接是最终结果。
 kernel void linear_grad_once(ONCE_DIMS, device const float* grad [[buffer(4)]], device half* g16 [[buffer(5)]],
                              device float* db [[buffer(6)]], ONCE_IDS)
 {
     threadgroup float part[ONCE_MAX];
-    column_once<false, false, true>(rows, cols, cpt, s, grad, nullptr, g16, nullptr, db, part, t, tg);
+    column_once<false, false, true, float, float>(rows, cols, cpt, s, grad, nullptr, g16, nullptr, db, part, t, tg);
 }
 kernel void linear_grad_relu_once(ONCE_DIMS, device const float* grad [[buffer(4)]], device const float* y [[buffer(5)]],
                                   device half* g16 [[buffer(6)]], device float* db [[buffer(7)]], ONCE_IDS)
 {
     threadgroup float part[ONCE_MAX];
-    column_once<true, false, true>(rows, cols, cpt, s, grad, y, g16, nullptr, db, part, t, tg);
+    column_once<true, false, true, float, float>(rows, cols, cpt, s, grad, y, g16, nullptr, db, part, t, tg);
 }
 kernel void linear_grad_relu_gz_once(ONCE_DIMS, device const float* grad [[buffer(4)]], device const float* y [[buffer(5)]],
                                      device half* g16 [[buffer(6)]], device float* gz [[buffer(7)]], device float* db [[buffer(8)]],
                                      ONCE_IDS)
 {
     threadgroup float part[ONCE_MAX];
-    column_once<true, true, true>(rows, cols, cpt, s, grad, y, g16, gz, db, part, t, tg);
+    column_once<true, true, true, float, float>(rows, cols, cpt, s, grad, y, g16, gz, db, part, t, tg);
+}
+// 第 7 版:linear_grad_relu16、column_sum_h16 的一次做完版(掩码读 half 的 y;按列加只存 half 的输入)。
+kernel void linear_grad_relu16_once(ONCE_DIMS, device const float* grad [[buffer(4)]], device const half* y [[buffer(5)]],
+                                    device half* g16 [[buffer(6)]], device float* db [[buffer(7)]], ONCE_IDS)
+{
+    threadgroup float part[ONCE_MAX];
+    column_once<true, false, true, float, half>(rows, cols, cpt, s, grad, y, g16, nullptr, db, part, t, tg);
+}
+kernel void column_sum_h16_once(ONCE_DIMS, device const half* in [[buffer(4)]], device float* out [[buffer(5)]], ONCE_IDS)
+{
+    threadgroup float part[ONCE_MAX];
+    column_once<false, false, false, half, float>(rows, cols, cpt, s, in, nullptr, nullptr, nullptr, out, part, t, tg);
 }
 
 // LayerNorm 的 dγ、dβ 一次做完:dgamma[c] = s_g·Σ dy·x̂,dbeta[c] = s_b·Σ dy,和 layernorm_param_grads 再加一轮逐位相同。
@@ -560,7 +587,7 @@ kernel void column_sum_scale_x4(constant uint& rows [[buffer(0)]], constant uint
     device const float* const ins[4] = {in0, in1, in2, in3};
     device float* const outs[4] = {out0, out1, out2, out3};
     const float ss[4] = {s0, s1, s2, s3};
-    column_pass<false, false, false>(rows, cols, ss[w], ins[w], nullptr, nullptr, nullptr, outs[w], gid.x);
+    column_pass<false, false, false, float, float>(rows, cols, ss[w], ins[w], nullptr, nullptr, nullptr, outs[w], gid.x);
 }
 
 // count 个(不带 relu 的)Linear 反向的第一遍:第 w 份是 linear_grad(rows, cols, s_w, grad_w, g16_w, part_w)。
@@ -580,7 +607,7 @@ kernel void linear_grad_x4(constant uint& rows [[buffer(0)]], constant uint& col
     device half* const gs[4] = {g0, g1, g2, g3};
     device float* const parts[4] = {part0, part1, part2, part3};
     const float ss[4] = {s0, s1, s2, s3};
-    column_pass<false, false, true>(rows, cols, ss[w], grads[w], nullptr, gs[w], nullptr, parts[w], gid.x);
+    column_pass<false, false, true, float, float>(rows, cols, ss[w], grads[w], nullptr, gs[w], nullptr, parts[w], gid.x);
 }
 
 // 同上,db 的全部求和也在这一次里(linear_grad_once 的 count 份):第 w 份是 linear_grad_once(rows, cols, cpt, s_w, …)。
@@ -602,7 +629,43 @@ kernel void linear_grad_once_x4(constant uint& rows [[buffer(0)]], constant uint
     device half* const gs[4] = {g0, g1, g2, g3};
     device float* const dbs[4] = {db0, db1, db2, db3};
     const float ss[4] = {s0, s1, s2, s3};
-    column_once<false, false, true>(rows, cols, cpt, ss[w], grads[w], nullptr, gs[w], nullptr, dbs[w], part, t, tg.x);
+    column_once<false, false, true, float, float>(rows, cols, cpt, ss[w], grads[w], nullptr, gs[w], nullptr, dbs[w], part, t, tg.x);
+}
+
+// 第 7 版(layer4_half 的 HALF_DQKV):注意力节点反向的 dV、dK、dQ 只存 half 之后,v、k、q 三个 bias 的梯度改由这三块 half 按列求和。
+// column_sum_h16_x4 是 count 份 column_sum_h16 的一轮,column_sum_h16_once_x4 是 count 份 column_sum_h16_once;其余照上面两个 *_x4。
+kernel void column_sum_h16_x4(constant uint& rows [[buffer(0)]], constant uint& cols [[buffer(1)]],
+                              constant uint& count [[buffer(2)]], X4_SCALES,
+                              device const half* in0 [[buffer(7)]], device const half* in1 [[buffer(8)]],
+                              device const half* in2 [[buffer(9)]], device const half* in3 [[buffer(10)]],
+                              device float* out0 [[buffer(11)]], device float* out1 [[buffer(12)]],
+                              device float* out2 [[buffer(13)]], device float* out3 [[buffer(14)]],
+                              uint3 gid [[thread_position_in_grid]])
+{
+    uint w = gid.z;
+    if (w >= count || w >= 4) return;
+    device const half* const ins[4] = {in0, in1, in2, in3};
+    device float* const outs[4] = {out0, out1, out2, out3};
+    const float ss[4] = {s0, s1, s2, s3};
+    column_pass<false, false, false, half, float>(rows, cols, ss[w], ins[w], nullptr, nullptr, nullptr, outs[w], gid.x);
+}
+
+// 同 linear_grad_once_x4:return 在 barrier 之前,但整个 threadgroup 的 w 相同,要走一起走。
+kernel void column_sum_h16_once_x4(constant uint& rows [[buffer(0)]], constant uint& cols [[buffer(1)]],
+                                   constant uint& count [[buffer(2)]], X4_SCALES, constant uint& cpt [[buffer(7)]],
+                                   device const half* in0 [[buffer(8)]], device const half* in1 [[buffer(9)]],
+                                   device const half* in2 [[buffer(10)]], device const half* in3 [[buffer(11)]],
+                                   device float* out0 [[buffer(12)]], device float* out1 [[buffer(13)]],
+                                   device float* out2 [[buffer(14)]], device float* out3 [[buffer(15)]],
+                                   uint t [[thread_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]])
+{
+    threadgroup float part[ONCE_MAX];
+    uint w = tg.z;
+    if (w >= count || w >= 4) return;
+    device const half* const ins[4] = {in0, in1, in2, in3};
+    device float* const outs[4] = {out0, out1, out2, out3};
+    const float ss[4] = {s0, s1, s2, s3};
+    column_once<false, false, false, half, float>(rows, cols, cpt, ss[w], ins[w], nullptr, nullptr, nullptr, outs[w], part, t, tg.x);
 }
 
 // LayerNorm 反向的 dx,和 layernorm.metal 的 layernorm_backward 是同一套算法、一字不差的写法,逐位相同,多两个开关:
@@ -650,9 +713,12 @@ kernel void layernorm_backward_res(LN_DX_ARGS, device const float* res [[buffer(
 // A 是 M×K、B 存成 N×K(取转置)的 half,res、C 是 M×N 的 float。和 matmul_half_nt 写出 C、再 add(res, C) 逐位相同。
 // matmul_half_nt_h16only 是同一个写法的另一种 epilogue:不加 res、不写 float,只写 half 的 C16 = half(A·Bᵀ)(注意力节点里输出
 // 投影的反向 dx 只喂给后面两个矩阵乘,见文件最后一节),和 matmul_half_nt 写出 C、再 float_to_half 逐位相同。
-template <bool RES, bool F32>
+// MASK(第 7 版,matmul_half_nt_relu16_h16only,layer4_half 的 HALF_DC):只写 half,写之前套 relu 的掩码 Y16 > 0(Y16 是 M×N 的
+// half,MLP 节点里 fc 只写 half 的输出):C16 = half(Y16 > 0 ? A·Bᵀ : 0)。和「matmul_half_nt 写出 float、linear_grad_relu16 拿 Y16
+// 套掩码再转 half」那一串的 g16 逐位相同(同一个 matmul2d、同一个三元式、同一次舍入),只是 float 的那一块不写不读。
+template <bool RES, bool F32, bool MASK = false>
 static void nt_epilogue_tile(uint M, uint N, uint K, device half* A, device half* B, device const float* res,
-                             device float* C, device half* C16, uint2 bid)
+                             device float* C, device half* C16, uint2 bid, device const half* Y16 = nullptr)
 {
     int row0 = int(bid.y) * TM, col0 = int(bid.x) * TN;
     if (row0 >= int(M) || col0 >= int(N)) return;   // 多发的:整组返回
@@ -673,8 +739,9 @@ static void nt_epilogue_tile(uint M, uint N, uint K, device half* A, device half
         uint row = uint(row0 + int(idx[1])), col = uint(col0 + int(idx[0]));
         if (row >= M || col >= N) continue;
         uint at = row * N + col;
-        if (F32) C[at] = RES ? res[at] + acc[i] : acc[i];
-        else     C16[at] = half(acc[i]);
+        if (F32)       C[at] = RES ? res[at] + acc[i] : acc[i];
+        else if (MASK) C16[at] = half(Y16[at] > half(0) ? acc[i] : 0.0f);
+        else           C16[at] = half(acc[i]);
     }
 }
 
@@ -687,6 +754,12 @@ kernel void matmul_half_nt_h16only(constant uint& M [[buffer(0)]], constant uint
                                    device half* A [[buffer(3)]], device half* B [[buffer(4)]], device half* C16 [[buffer(5)]],
                                    uint2 bid [[threadgroup_position_in_grid]])
 { nt_epilogue_tile<false, false>(M, N, K, A, B, nullptr, nullptr, C16, bid); }
+
+kernel void matmul_half_nt_relu16_h16only(constant uint& M [[buffer(0)]], constant uint& N [[buffer(1)]],
+                                          constant uint& K [[buffer(2)]], device half* A [[buffer(3)]], device half* B [[buffer(4)]],
+                                          device const half* Y16 [[buffer(5)]], device half* C16 [[buffer(6)]],
+                                          uint2 bid [[threadgroup_position_in_grid]])
+{ nt_epilogue_tile<false, false, true>(M, N, K, A, B, nullptr, nullptr, C16, bid, Y16); }
 
 // ---------------------------------------------------------------- 注意力合成一个节点(attention_*、causal_softmax_*、layernorm_forward_h16)
 //
@@ -798,6 +871,10 @@ kernel void attention_tn(ATTN_ARGS, device float* C [[buffer(6)]], ATTN_BID)
 { attention_mix_tile<true, false>(n, H, T, D, A, B, C, nullptr, bid); }
 kernel void attention_nn_h16only(ATTN_ARGS, device half* C16 [[buffer(6)]], ATTN_BID)
 { attention_mix_tile<false, true>(n, H, T, D, A, B, nullptr, C16, bid); }
+// 第 7 版(layer4_half 的 HALF_DQKV):反向的 dV = P16ᵀ·dO、dK = dS16ᵀ·Q 只写 half(dQ = dS16·K 用上面的 attention_nn_h16only)。
+// 它们只喂给 v、k、q 三个 Linear 的反向(两个矩阵乘和 db 的按列和),和 attention_tn 写出 float 再转 half 逐位相同。
+kernel void attention_tn_h16only(ATTN_ARGS, device half* C16 [[buffer(6)]], ATTN_BID)
+{ attention_mix_tile<true, true>(n, H, T, D, A, B, nullptr, C16, bid); }
 
 // 因果 softmax 的前向,和 attention.metal 的 causal_softmax_forward 一字不差(一个线程一行,第 r 行只看 j ≤ r % cols),
 // 每格的值写 float 的 y(F32 时)和 half 的 y16。
@@ -828,7 +905,23 @@ kernel void causal_softmax_h16only(constant uint& rows [[buffer(0)]], constant u
                                    device half* y16 [[buffer(4)]], uint r [[thread_position_in_grid]])
 { softmax_rows<false>(rows, cols, scale, x, nullptr, y16, r); }
 
-// 因果 softmax 的反向,和 causal_softmax_backward 一字不差,dx 只写 half。
+// 因果 softmax 的反向,和 causal_softmax_backward 一字不差,dx 只写 half。YT 是 y 的元素类型(第 7 版):float 时和原来一字不差;
+// half 时(causal_softmax_backward_y16,layer4_half 的 HALF_P 且 FUSE_SCORES 关着)前向只存了 half 的权重 P16,这里拿它当 y:
+// 读进来先转成 float(精确),式子和语句照旧,所以结果和「把 half(y) 转回 float 喂给 float 的版本」逐位相同,差别只在 y 舍入成了 half。
+template <typename YT>
+static void softmax_backward_rows(uint rows, uint cols, float scale, device const YT* y, device const float* dy,
+                                  device half* dx16, uint r)
+{
+    if (r >= rows) return;
+    uint last = r % cols;
+    float dot = 0.0f;
+    for (uint j = 0; j <= last; ++j) dot += float(y[r * cols + j]) * dy[r * cols + j];
+    for (uint j = 0; j < cols; ++j) {
+        float v = j <= last ? scale * float(y[r * cols + j]) * (dy[r * cols + j] - dot) : 0.0f;
+        dx16[r * cols + j] = half(v);
+    }
+}
+
 kernel void causal_softmax_backward_h16only(constant uint&      rows  [[buffer(0)]],
                                             constant uint&      cols  [[buffer(1)]],
                                             constant float&     scale [[buffer(2)]],
@@ -836,16 +929,15 @@ kernel void causal_softmax_backward_h16only(constant uint&      rows  [[buffer(0
                                             device const float* dy    [[buffer(4)]],
                                             device half*        dx16  [[buffer(5)]],
                                             uint r [[thread_position_in_grid]])
-{
-    if (r >= rows) return;
-    uint last = r % cols;
-    float dot = 0.0f;
-    for (uint j = 0; j <= last; ++j) dot += y[r * cols + j] * dy[r * cols + j];
-    for (uint j = 0; j < cols; ++j) {
-        float v = j <= last ? scale * y[r * cols + j] * (dy[r * cols + j] - dot) : 0.0f;
-        dx16[r * cols + j] = half(v);
-    }
-}
+{ softmax_backward_rows<float>(rows, cols, scale, y, dy, dx16, r); }
+kernel void causal_softmax_backward_y16(constant uint&      rows  [[buffer(0)]],
+                                        constant uint&      cols  [[buffer(1)]],
+                                        constant float&     scale [[buffer(2)]],
+                                        device const half*  y16   [[buffer(3)]],
+                                        device const float* dy    [[buffer(4)]],
+                                        device half*        dx16  [[buffer(5)]],
+                                        uint r [[thread_position_in_grid]])
+{ softmax_backward_rows<half>(rows, cols, scale, y16, dy, dx16, r); }
 
 // LayerNorm 的前向,和 layernorm.metal 的 layernorm_forward 一字不差(ε 同样是 1e-5),另写 half 的 y16。
 constant constexpr float LN_EPS = 1e-5f;
@@ -1048,11 +1140,14 @@ kernel void attention_softmax_h16only(ATTN_ARGS, constant float& scale [[buffer(
 // 反向:dP = dO·Vᵀ 一块块现算,dS16 = half(scale·y·(dP - dot)),dot = Σ_j y·dP(顺着 j 加,照 causal_softmax_backward)。
 // A 是 dO、B 是 V(都是 [B·T × C] 里的子矩阵),y 是前向写出的 float P((n, T, T)),dS16 是 (n, T, T) 的 half。
 // 「y·dP 加进 dot」写在一句里(和原 kernel 一样,可能合成 FMA),所以不能先由 128 个线程各自乘好:dP 原样放进 threadgroup 内存。
-kernel void attention_softmax_backward(ATTN_ARGS, constant float& scale [[buffer(6)]], device const float* y [[buffer(7)]],
-                                       device half* dS16 [[buffer(8)]], ATTN_BID, uint tid [[thread_index_in_threadgroup]])
+// YT 是 y 的元素类型(第 7 版):float 时(attention_softmax_backward)和原来一字不差;half 时(attention_softmax_backward_y16,
+// layer4_half 的 HALF_P)y 就是前向写出的 half 权重 P16(前向不再写 float 的 P),读进来先转成 float(精确),其余照旧,所以结果和
+// 「half(y) 转回 float 喂给 float 的版本」逐位相同,和 float 的 y 比只差在 y 舍入成了 half。
+template <typename YT>
+static void softmax_backward_tile(uint n, uint H, uint T, uint D, device half* A, device half* B, float scale,
+                                  device const YT* y, device half* dS16, threadgroup float* S, threadgroup float* stats,
+                                  uint3 bid, uint tid)
 {
-    threadgroup float S[TM * SROW];
-    threadgroup float stats[TM];
     int row0 = int(bid.y) * TM;
     if (bid.x != 0 || bid.z >= n || row0 >= int(T)) return;   // 多发的(grid 的 x 只要 1):整组返回
     using E = dextents<int32_t, 2>;
@@ -1069,7 +1164,7 @@ kernel void attention_softmax_backward(ATTN_ARGS, constant float& scale [[buffer
     uint blocks = bid.y + 1, last = bid.y;
     uint i = uint(row0) + tid;
     bool mine = tid < uint(TM) && i < T;
-    device const float* yg = y + bid.z * T * T;
+    device const YT* yg = y + bid.z * T * T;
     device half* dg = dS16 + bid.z * T * T;
     float dot = 0.0f;
     for (uint cb = 0; cb < blocks; ++cb) {             // ① dot,照 causal_softmax_backward 的顺序
@@ -1084,15 +1179,15 @@ kernel void attention_softmax_backward(ATTN_ARGS, constant float& scale [[buffer
         if (mine) {
             uint count = min(uint(TN), i + 1 - cb * TN);
             threadgroup const float* Sr = S + tid * SROW;
-            device const float* yr = yg + i * T + cb * TN;
+            device const YT* yr = yg + i * T + cb * TN;
             uint jj = 0;
             for (; jj + U <= count; jj += U) {                 // 先读 16 对,再按 j 从小到大加(和原 kernel 同一句,顺序不变)
                 float yv[U], pv[U];
-                for (uint k = 0; k < U; ++k) { yv[k] = yr[jj + k]; pv[k] = Sr[jj + k]; }
+                for (uint k = 0; k < U; ++k) { yv[k] = float(yr[jj + k]); pv[k] = Sr[jj + k]; }
                 for (uint k = 0; k < U; ++k) dot += yv[k] * pv[k];
             }
             for (; jj < count; ++jj)
-                dot += yr[jj] * Sr[jj];
+                dot += float(yr[jj]) * Sr[jj];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1106,7 +1201,7 @@ kernel void attention_softmax_backward(ATTN_ARGS, constant float& scale [[buffer
             auto idx = acc.get_multidimensional_index(e);
             uint r = uint(idx[1]), row = uint(row0) + r, j = cb * TN + uint(idx[0]);
             if (row >= T || j >= T) continue;
-            float v = j <= row ? scale * yg[row * T + j] * (acc[e] - stats[r]) : 0.0f;
+            float v = j <= row ? scale * float(yg[row * T + j]) * (acc[e] - stats[r]) : 0.0f;
             dg[row * T + j] = half(v);
         }
     }
@@ -1114,6 +1209,21 @@ kernel void attention_softmax_backward(ATTN_ARGS, constant float& scale [[buffer
     for (uint r = 0; r < rows; ++r)                    // 整块被遮住的列:写 0
         for (uint j = blocks * TN + tid; j < T; j += 128)
             dg[(uint(row0) + r) * T + j] = half(0.0f);
+}
+
+kernel void attention_softmax_backward(ATTN_ARGS, constant float& scale [[buffer(6)]], device const float* y [[buffer(7)]],
+                                       device half* dS16 [[buffer(8)]], ATTN_BID, uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float S[TM * SROW];
+    threadgroup float stats[TM];
+    softmax_backward_tile<float>(n, H, T, D, A, B, scale, y, dS16, S, stats, bid, tid);
+}
+kernel void attention_softmax_backward_y16(ATTN_ARGS, constant float& scale [[buffer(6)]], device const half* y16 [[buffer(7)]],
+                                           device half* dS16 [[buffer(8)]], ATTN_BID, uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float S[TM * SROW];
+    threadgroup float stats[TM];
+    softmax_backward_tile<half>(n, H, T, D, A, B, scale, y16, dS16, S, stats, bid, tid);
 }
 
 // ---------------------------------------------------------------- q、k、v 三路的 dx 一次加完(matmul_half_nt_sum3*,layer4_half 的 FUSE_DX)
@@ -1175,3 +1285,23 @@ kernel void matmul_half_nt_sum3(SUM3_ARGS, device float* C [[buffer(9)]], uint2 
 kernel void matmul_half_nt_sum3_res(SUM3_ARGS, device const float* res [[buffer(9)]], device float* C [[buffer(10)]],
                                     uint2 bid [[threadgroup_position_in_grid]])
 { nt_sum3_tile<true>(M, N, K, A0, A1, A2, B0, B1, B2, res, C, bid); }
+
+// ---------------------------------------------------------------- 只存 half 的中间量(第 7 版,layer4_half 的 HALF_P、FUSE_MLP、HALF_DC、HALF_DQKV)
+//
+// 大配置每步绑定的字节里还有几块 float 的中间量,读它的只有矩阵乘(本来就先转 half),或者只拿它当掩码、当 softmax 反向的 y。第 7 版把它们
+// 改成只存 half,新 kernel 都是旧 kernel 换一个输入或输出的类型,跟着各自的近亲写在上面几节里:
+//   linear_half_bias_relu_h16only   fc 的前向只写 half(MLP 节点,FUSE_MLP)                         Linear 的 epilogue 一节
+//   linear_grad_relu16(_once)        掩码读 half 的 fc 输出(MLP 节点、HALF_DC 关着时)                 反向的按列求和、一次做完两节
+//   matmul_half_nt_relu16_h16only   dc = g·Woutᵀ 在 epilogue 里套掩码、只写 half(HALF_DC)             matmul_half_nt_res 旁边
+//   column_sum_h16(_once、_x4、_once_x4)  按列加只存 half 的梯度(fc、q、k、v 的 bias,HALF_DC、HALF_DQKV) 反向的按列求和、一次做完、*_x4 三节
+//   attention_tn_h16only            反向的 dV、dK 只写 half(HALF_DQKV;dQ 用 attention_nn_h16only)     注意力合成一个节点一节
+//   attention_softmax_backward_y16  softmax 的反向拿 half 的 P16 当 y(HALF_P)                          打分并进 softmax 一节
+//   causal_softmax_backward_y16     同上,FUSE_SCORES 关着时那条路                                     注意力合成一个节点一节
+// 写法:读 half 的地方先转成 float(half → float 是精确的),式子、语句、加法顺序一字不改;写 half 的地方就是原来写 float 再 float_to_half
+// 的那一次舍入。所以每个新 kernel 和「把 half 在主机上转回 float、喂给旧 kernel(或旧 kernel 写出 float 再转 half)」逐位相同,
+// tests/test_half.py 第 7 节每个都这样比,也和 float64 按舍入推出来的界比。
+// 和不合并时数值上差三处(都是多了一次 half 舍入):softmax 反向的 y 舍入成 half;relu 的掩码按 half(y) > 0 判断(只在 0 < y ≤ 2⁻²⁵
+// 时和 y > 0 不同:half 的最小非规格化数是 2⁻²⁴,2⁻²⁵ 正好一半,舍入到偶数得 0);fc、q、k、v 的 bias 梯度由舍入成 half 的梯度求和。
+// 掩码的比较写成 y > half(0)(或 YT(0)):NaN、-0 不放行,和 float 的 y > 0.0f 一样。
+// CUDA 一侧:读 half 是 __half2float(x),写 half 是 __float2half(x)(cuda_fp16.h;这两个名字这次没有对着文档核),其余和各自近亲的
+// 写法一样(本文件在方言测试的跳过表里,没有逐位对过)。

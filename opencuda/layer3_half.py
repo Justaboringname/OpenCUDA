@@ -17,6 +17,10 @@ linear 的 float_out = False、matmul 的 half_out = True 是只写 half 的两�
 少发 launch(第 6 版,第 4 层的 COLSUM_ONE_LAUNCH、BATCH_NODE_GRADS):column_sum、linear_grad、layer_norm_backward 的
 once = True(按列求和的几轮一次 launch 做完,段数 2 到 16 时;见 _make_once_plan),column_sum_x4、linear_grad_x4(形状相同的
 最多 4 份一次 launch)。都和原来的做法逐位相同。
+只存 half 的中间量(第 7 版,第 4 层的 HALF_P、FUSE_MLP、HALF_DC、HALF_DQKV):column_sum_half / column_sum_half_x4(按列加只存 half
+的梯度)、linear_grad 的 y_half(掩码读 half 的输出)、matmul 的 relu_y16(dc 在 epilogue 里套掩码、只写 half)、linear 带 relu 的
+float_out = False、attention_mix 的 trans_a 加 half_out、两个 softmax 反向的 y_half。每个函数本身和「把 half 转回 float 再用原来的
+函数」逐位相同;第 4 层用它们时,结果和不合并时差在 half 的那次舍入(见 layer4_half 的模块说明)。
 输出照常 rt.malloc;它会复用缓存里的旧 buffer(见第 2 层的 empty_cache),所以每个函数都把输出整块写满。
 """
 import numpy as np
@@ -142,9 +146,57 @@ def column_sum(x, rows, cols, scale=1.0, fast=True, once=False):
         x, rows = out, segments
 
 
-def linear_grad(grad, M, N, y=None, write_gz=False, scale=1.0, fast=True, once=False):
+def column_sum_half(x16, rows, cols, scale=1.0, once=False):
+    """只存 half 的 x16[rows×cols] 每一列的和乘 scale,返回新的 float [cols](第 7 版)。读进来先转成 float(精确),分段、加法顺序、
+    scale 只乘在最后一轮都和 column_sum 一样,所以结果和「把 x16 转回 float、再 column_sum(…, scale)」逐位相同;第一轮是
+    half.metal 的 column_sum_h16(once 而且段数 2 到 ONCE_SEGMENT_LIMIT 时是 column_sum_h16_once,一次做完),后面几轮照旧是
+    column_sum_scale。第 4 层的 HALF_DC、HALF_DQKV 用它求 fc、q、k、v 的 bias 梯度:梯度只存了 half,bias 梯度就由舍入成 half 的
+    梯度求和(不合并时是由 float 的梯度求和,两者差在每项的那次舍入,见 layer4_half 的模块说明)。
+    对应 cuDNN 的 cudnnReduceTensor(A 取 CUDNN_DATA_HALF、C 取 float 的组合这次没有对着文档核,不写原文)。"""
+    _need_half(x16, rows * cols, "x16")
+    plan = _once_plan("column_sum_h16_once", rows, cols) if once else None
+    if plan is not None:
+        kernel, cpt, threads, groups = plan
+        out = rt.malloc(4 * cols)
+        kernel.launch(groups, threads, np.uint32(rows), np.uint32(cols), np.uint32(cpt), np.float32(scale), x16, out)
+        return out
+    segments = _blocks(rows)
+    last = segments == 1
+    part = rt.malloc(4 * segments * cols)
+    _kernel("half.metal", "column_sum_h16").launch(_blocks(segments * cols, _PASS_BLOCK), _PASS_BLOCK, np.uint32(rows),
+                                                   np.uint32(cols), np.float32(scale if last else 1.0), x16, part)
+    return part if last else column_sum(part, segments, cols, scale)
+
+
+def column_sum_half_x4(xs16, rows, cols, scales, once=False):
+    """最多 4 份形状相同的 column_sum_half 一起做(第 7 版,注意力节点里 v、k、q 三个 bias 的梯度,第 4 层的 HALF_DQKV 连同
+    BATCH_NODE_GRADS):返回 [column_sum_half(xs16[i], rows, cols, scales[i], once)],逐位相同;第一轮一次 launch
+    (column_sum_h16_x4,once 而且段数合适时是 column_sum_h16_once_x4、直接出结果),后面几轮也是几份一起(column_sum_x4)。"""
+    if len(scales) != len(xs16):
+        raise ValueError(f"{len(xs16)} 份输入配了 {len(scales)} 个 scale")
+    for i, x in enumerate(xs16):
+        _need_half(x, rows * cols, f"第 {i} 份输入")
+    count = len(xs16)
+    scales = [float(s) for s in scales]
+    plan = _once_plan("column_sum_h16_once_x4", rows, cols) if once else None
+    if plan is not None:
+        kernel, cpt, threads, groups = plan
+        outs = [rt.malloc(4 * cols) for _ in range(count)]
+        kernel.launch((groups, 1, count), threads, np.uint32(rows), np.uint32(cols), np.uint32(count),
+                      *(np.float32(s) for s in _four(scales, "scale")), np.uint32(cpt), *_four(xs16, "输入"), *_four(outs, "输出"))
+        return outs
+    segments = _blocks(rows)
+    parts = [rt.malloc(4 * segments * cols) for _ in range(count)]
+    _kernel("half.metal", "column_sum_h16_x4").launch(
+        (_blocks(segments * cols, _PASS_BLOCK), 1, count), _PASS_BLOCK, np.uint32(rows), np.uint32(cols), np.uint32(count),
+        *(np.float32(s if segments == 1 else 1.0) for s in _four(scales, "scale")), *_four(xs16, "输入"), *_four(parts, "输出"))
+    return parts if segments == 1 else column_sum_x4(parts, segments, cols, scales)
+
+
+def linear_grad(grad, M, N, y=None, write_gz=False, scale=1.0, fast=True, once=False, y_half=False):
     """Linear 反向的第一遍,一次 launch 读一遍 grad(和 y):返回 (g16, gz, db)。
-    * gz = grad·[y > 0](给了 y 时,y 是前向的输出,relu 的掩码),否则就是 grad;
+    * gz = grad·[y > 0](给了 y 时,y 是前向的输出,relu 的掩码),否则就是 grad;y_half 时 y 是只存了 half 的输出(第 7 版,
+      MLP 节点里 fc 的输出),掩码是 half(y) > 0(linear_grad_relu16*;和把 y16 转回 float 再用 float 版逐位相同);
     * g16 是 gz 的 half 副本(和 to_half(gz) 逐位相同),给 dx = gz·Wᵀ、dW = xᵀ·gz 两个矩阵乘;
     * db = gz 按列求和乘 scale(和 column_sum(gz, M, N, scale) 逐位相同:第一轮就在这一遍里,后面几轮照旧);
     * write_gz 时另写一份 float 的 gz 返回(残差那一路要它,而且带 relu 时它不是 grad 本身),否则 gz 返回 None。
@@ -156,13 +208,15 @@ def linear_grad(grad, M, N, y=None, write_gz=False, scale=1.0, fast=True, once=F
     之前单独一遍,掩码用前向的输出。文档没写它的 bias 梯度是按掩码之前还是之后的值求的,这里是之后(db 本来就该这样)。"""
     _need(grad, M * N, "grad")
     if y is not None:
-        _need(y, M * N, "y")
+        (_need_half if y_half else _need)(y, M * N, "y")
     if write_gz and y is None:
         raise ValueError("不带 relu 时 gz 就是 grad 本身,不用另写")
+    if y_half and (y is None or write_gz):
+        raise ValueError("y_half 只做了带 relu、不写 gz 的那一种")
     segments = _blocks(M)
     g16 = rt.malloc(2 * M * N)
     gz = rt.malloc(4 * M * N) if write_gz else None
-    name = "linear_grad" + "_relu" * (y is not None) + "_gz" * write_gz
+    name = "linear_grad" + ("_relu16" if y_half else "_relu" * (y is not None)) + "_gz" * write_gz
     plan = _once_plan(name + "_once", M, N) if once else None
     part = rt.malloc(4 * (N if plan is not None else segments * N))
     args = [grad] + ([y] if y is not None else []) + [g16] + ([gz] if write_gz else []) + [part]
@@ -287,7 +341,8 @@ def _need_half(buf, count, what):
         raise ValueError(f"{what} 应该有 {count} 个 half({2 * count} 字节),这块 buffer 只有 {buf.nbytes} 字节")
 
 
-def matmul(a, b, batch, M, N, K, trans_a=False, trans_b=False, split=1, scale=1.0, fast=True, residual=None, half_out=False):
+def matmul(a, b, batch, M, N, K, trans_a=False, trans_b=False, split=1, scale=1.0, fast=True, residual=None, half_out=False,
+           relu_y16=None):
     """一批矩阵乘 C[g] = op(A[g])·op(B[g]),g = 0 … batch-1。A、B 是 half(to_half 转好的),返回新的 float32
     [batch×M×N]。op(A) 是 M×K:trans_a 时 A 的每组存成 K×M,取它的转置;B 同理。各组紧挨着存,和
     layer3_transformer.bmm 一样;batch = 1 就是普通的矩阵乘。转置不搬数据,交给 matmul2d 的转置标志(见 half.metal)。
@@ -320,14 +375,25 @@ def matmul(a, b, batch, M, N, K, trans_a=False, trans_b=False, split=1, scale=1.
     half_out 同样只用于 batch = 1、不 trans_a、trans_b、不带 residual、不拆 K:不写 float,返回新的 half [M×N] = half(A·Bᵀ)
     (half.metal 的 matmul_half_nt_h16only,和写出 float 再 to_half 逐位相同)。注意力节点里输出投影的反向 dx 只喂给后面的
     矩阵乘,用它。(cuBLAS 里 C 取 half 的组合这次没有对着文档核,不写对照。)
+    relu_y16(第 7 版,只和 half_out 一起用):写之前再套 relu 的掩码,返回 half(relu_y16 > 0 ? A·Bᵀ : 0)(half.metal 的
+    matmul_half_nt_relu16_h16only),relu_y16 是 M×N 的 half(MLP 节点里 fc 只写 half 的输出)。和「写出 float、再
+    linear_grad(…, y=relu_y16, y_half=True) 的 g16」逐位相同。第 4 层的 HALF_DC 用它算 MLP 反向里的 dc:不写 float 的那一块。
+    (cuBLASLt 的 CUBLASLT_EPILOGUE_DRELU 也是在矩阵乘的输出上套 relu 的掩码,掩码另给一个输入;它输出的类型这次没有对着文档核。)
     """
     _need_half(a, batch * M * K, "A")
     _need_half(b, batch * K * N, "B")
+    if relu_y16 is not None and not half_out:
+        raise ValueError("relu_y16 只和 half_out 一起用")
     if half_out:
         if batch != 1 or trans_a or not trans_b or split != 1 or residual is not None:
             raise ValueError(f"只写 half 只支持 batch = 1、不 trans_a、trans_b、不拆 K、不带 residual,收到 batch {batch}、"
                              f"trans_a {trans_a}、trans_b {trans_b}、段数 {split}、residual {residual is not None}")
         c16 = rt.malloc(2 * M * N)
+        if relu_y16 is not None:
+            _need_half(relu_y16, M * N, "relu_y16")
+            _kernel("half.metal", "matmul_half_nt_relu16_h16only").launch(
+                (_blocks(N, 64), _blocks(M, 64)), _SIMDGROUPS_4, np.uint32(M), np.uint32(N), np.uint32(K), a, b, relu_y16, c16)
+            return c16
         _kernel("half.metal", "matmul_half_nt_h16only").launch((_blocks(N, 64), _blocks(M, 64)), _SIMDGROUPS_4,
                                                                np.uint32(M), np.uint32(N), np.uint32(K), a, b, c16)
         return c16
@@ -369,7 +435,8 @@ def linear(a, b, M, N, K, bias=None, residual=None, relu=False, half_out=False, 
     文档没写 beta·C 和 bias、relu 的先后;C16 在 cuBLASLt 里没找到对应。
 
     float_out = False 时不写 float 的 C,只写 C16,返回 (None, C16):注意力节点里 q、k、v 的 Linear(结果只喂给矩阵乘)用,
-    kernel 是 linear_half_bias_h16only,只做了「带 bias、不带残差、不过 relu」这一种,别的组合报错。"""
+    kernel 是 linear_half_bias_h16only;第 7 版另有带 relu 的 linear_half_bias_relu_h16only(MLP 节点里 fc 的前向,结果只喂给
+    out 的矩阵乘、反向的掩码也读这份 half)。只做了这两种(带 bias、不带残差),别的组合报错。"""
     _need_half(a, M * K, "A")
     _need_half(b, K * N, "B")
     if bias is not None:
@@ -377,11 +444,11 @@ def linear(a, b, M, N, K, bias=None, residual=None, relu=False, half_out=False, 
     if residual is not None:
         _need(residual, M * N, "residual")
     if not float_out:
-        if bias is None or residual is not None or relu:
-            raise ValueError("只写 half 的 linear 只做了带 bias、不带残差、不过 relu 的那一种")
+        if bias is None or residual is not None:
+            raise ValueError("只写 half 的 linear 只做了带 bias、不带残差的两种(过不过 relu)")
         c16 = rt.malloc(2 * M * N)
-        _kernel("half.metal", "linear_half_bias_h16only").launch((_blocks(N, 64), _blocks(M, 64)), _SIMDGROUPS_4,
-                                                                 np.uint32(M), np.uint32(N), np.uint32(K), a, b, bias, c16)
+        _kernel("half.metal", "linear_half_bias" + "_relu" * relu + "_h16only").launch(
+            (_blocks(N, 64), _blocks(M, 64)), _SIMDGROUPS_4, np.uint32(M), np.uint32(N), np.uint32(K), a, b, bias, c16)
         return None, c16
     c = rt.malloc(4 * M * N)
     c16 = rt.malloc(2 * M * N) if half_out else None
@@ -440,14 +507,14 @@ def attention_mix(p, b, batch, heads, T, D, trans_a=False, half_out=False):
     位置,不再单独 permute):P 是 (n, T, T) 紧挨着存的 half(softmax 的权重或 dscores),trans_a 时取每组的转置;B 是 half 的
     [B·T × C],第 g 组同样直接取子矩阵。返回新的 [B·T × C]:half_out 时只写 half(前向的 P·V,只喂给输出投影),否则 float
     (反向的 dV = Pᵀ·dO、dQ = dS·K、dK = dSᵀ·Q,接着给 Linear 的反向)。和「拆头、matmul、并头(再 to_half)」逐位相同。
+    第 7 版(第 4 层的 HALF_DQKV)反向的 dV、dQ、dK 也只写 half(它们只喂给 v、k、q 三个 Linear 的反向),trans_a 时是
+    attention_tn_h16only。
     对应同上。"""
     n, C = _heads(batch, heads, T, D)
     _need_half(p, n * T * T, "P")
     _need_half(b, batch * T * C, "B")
-    if half_out and trans_a:
-        raise ValueError("只写 half 的只做了不转置的那一种(前向的 P·V)")
     out = rt.malloc((2 if half_out else 4) * batch * T * C)
-    name = "attention_nn_h16only" if half_out else "attention_tn" if trans_a else "attention_nn"
+    name = ("attention_tn" if trans_a else "attention_nn") + "_h16only" * half_out
     _kernel("half.metal", name).launch((_blocks(D, 64), _blocks(T, 64), n), _SIMDGROUPS_4,
                                        np.uint32(n), np.uint32(heads), np.uint32(T), np.uint32(D), p, b, out)
     return out
@@ -469,13 +536,15 @@ def causal_softmax(x, rows, cols, scale, keep_float=True):
     return None, y16
 
 
-def causal_softmax_backward(y, dy, rows, cols, scale):
+def causal_softmax_backward(y, dy, rows, cols, scale, y_half=False):
     """layer3_transformer.causal_softmax_backward 的 half 路径版本:同样的写法,dx 只写 half(它只喂给 dQ、dK 两个矩阵乘),
-    返回新的 half [rows×cols],和那边的结果再 to_half 逐位相同。对照见那个函数(cudnnSoftmaxBackward,alpha = scale)。"""
-    _need(y, rows * cols, "y")
+    返回新的 half [rows×cols],和那边的结果再 to_half 逐位相同。对照见那个函数(cudnnSoftmaxBackward,alpha = scale)。
+    y_half(第 7 版,第 4 层的 HALF_P):y 是前向只写的 half 权重(causal_softmax_backward_y16),读进来转成 float 照旧算,和「把它
+    转回 float 再用 float 的版本」逐位相同;和 float 的 y 比,差别只在 y 舍入成了 half。"""
+    (_need_half if y_half else _need)(y, rows * cols, "y")
     _need(dy, rows * cols, "dy")
     dx16 = rt.malloc(2 * rows * cols)
-    _kernel("half.metal", "causal_softmax_backward_h16only").launch(
+    _kernel("half.metal", "causal_softmax_backward_y16" if y_half else "causal_softmax_backward_h16only").launch(
         _blocks(rows), _BLOCK, np.uint32(rows), np.uint32(cols), np.float32(scale), y, dy, dx16)
     return dx16
 
@@ -511,18 +580,18 @@ def attention_softmax(q, k, batch, heads, T, D, scale, keep_float=True):
     return y, y16
 
 
-def attention_softmax_backward(do, v, y, batch, heads, T, D, scale):
+def attention_softmax_backward(do, v, y, batch, heads, T, D, scale, y_half=False):
     """softmax 的反向并进 dP = dO·Vᵀ:返回新的 half (n, T, T) 的 dS,和
-    causal_softmax_backward(y, attention_scores(do, v, …), …) 逐位相同,dP 不写出去(half.metal 的 attention_softmax_backward)。
-    do、v 是 half 的 [B·T × C],y 是前向的 float (n, T, T)。"""
+    causal_softmax_backward(y, attention_scores(do, v, …), …, y_half) 逐位相同,dP 不写出去(half.metal 的
+    attention_softmax_backward)。do、v 是 half 的 [B·T × C],y 是前向的 float (n, T, T);y_half(第 7 版,第 4 层的 HALF_P)时
+    y 是前向只写的 half 权重 P16(attention_softmax_backward_y16)。"""
     n, C = _heads(batch, heads, T, D)
     _need_half(do, batch * T * C, "dO")
     _need_half(v, batch * T * C, "V")
-    _need(y, n * T * T, "y")
+    (_need_half if y_half else _need)(y, n * T * T, "y")
     ds16 = rt.malloc(2 * n * T * T)
-    _kernel("half.metal", "attention_softmax_backward").launch((1, _blocks(T, 64), n), _SIMDGROUPS_4,
-                                                               *(np.uint32(v_) for v_ in (n, heads, T, D)), do, v,
-                                                               np.float32(scale), y, ds16)
+    _kernel("half.metal", "attention_softmax_backward_y16" if y_half else "attention_softmax_backward").launch(
+        (1, _blocks(T, 64), n), _SIMDGROUPS_4, *(np.uint32(v_) for v_ in (n, heads, T, D)), do, v, np.float32(scale), y, ds16)
     return ds16
 
 

@@ -1002,8 +1002,9 @@ def test_struct_argument_limited_to_4kb():
         take_big.launch(1, 1, np.zeros(1024, np.float32), rt.to_device(np.zeros(1, np.float32)))
 
 
-def test_poisoned_workloads_reach_the_v6_kernels(monkeypatch):
-    """毒化测试的负载里真的走到了第 6 版的新 kernel(按列求和一次做完、几份一起、AdamW 几个参数一次)。"""
+def test_poisoned_workloads_reach_the_v6_and_v7_kernels(monkeypatch):
+    """毒化测试的负载里真的走到了第 6 版的新 kernel(按列求和一次做完、几份一起、AdamW 几个参数一次)和第 7 版的新 kernel
+    (只存 half 的中间量:GPT 里默认走到的,加上直接调第 3 层的那几个)。"""
     seen = set()
     real = rt.Kernel.launch
 
@@ -1014,14 +1015,18 @@ def test_poisoned_workloads_reach_the_v6_kernels(monkeypatch):
     _workloads()
     want = {"column_sum_once", "linear_grad_once", "linear_grad_relu_once", "linear_grad_relu_gz_once",
             "layernorm_param_grads_once", "column_sum_scale_x4", "linear_grad_x4", "linear_grad_once_x4", "adamw_multi"}
+    want |= {"column_sum_h16", "column_sum_h16_once", "column_sum_h16_x4", "column_sum_h16_once_x4", "linear_grad_relu16",
+             "linear_grad_relu16_once", "matmul_half_nt_relu16_h16only", "linear_half_bias_relu_h16only", "attention_tn_h16only",
+             "causal_softmax_backward_y16", "attention_softmax_backward_y16"}
     assert want <= seen, want - seen
 
 
 def _workloads():
     """毒化测试用的几样训练:MNIST 那样的 MLP 走 3 步 SGD;小 GPT 走 3 步 AdamW(naive 和 half 各一次,half 另有一次
-    batch 20,320 行:反向的按列求和要两轮,linear_grad 等的部分和、第二轮也拿到带旧数据的 buffer),之后在 no_grad() 里
-    再前向一次(half 时是注意力节点只写 half 的路径);GPT 里走不到的两种按列求和一次做完(第 6 版)直接调第 3 层各一次;
-    强化学习 2 次更新。返回每一步的 loss 和最后的全部参数。数据是随机的,不读 data/。"""
+    batch 20,320 行:反向的按列求和要两轮,linear_grad 等的部分和、第二轮也拿到带旧数据的 buffer;第 7 版的四个开关默认开着,
+    batch 4、20 再关着各跑一次,走第 6 版的那几个 kernel),之后在 no_grad() 里再前向一次(half 时是注意力节点、MLP 节点只写 half 的
+    路径);GPT 里走不到的两种按列求和一次做完(第 6 版)和第 7 版的几个 kernel 直接调第 3 层各一次;强化学习 2 次更新。
+    返回每一步的 loss 和最后的全部参数。数据是随机的,不读 data/。"""
     from opencuda import layer4_half as half
     from opencuda.layer4_autograd import Tensor, cross_entropy, no_grad
     from opencuda.layer4_nn import MLP, SGD
@@ -1038,8 +1043,12 @@ def _workloads():
         opt.step()
         out.append(loss.numpy())
     out += [p.numpy() for p in mlp.parameters()]
-    for mode, batch in (("naive", 4), ("half", 4), ("half", 20)):
+    v7 = ("HALF_P", "FUSE_MLP", "HALF_DC", "HALF_DQKV")
+    for mode, batch, v7_on in (("naive", 4, True), ("half", 4, True), ("half", 20, True), ("half", 4, False), ("half", 20, False)):
         previous = half.set_matmul(mode)
+        saved = {name: getattr(half, name) for name in v7}
+        for name in v7:
+            setattr(half, name, v7_on)
         try:
             gpt = GPT(11, 16, width=32, heads=4, layers=2, seed=1)
             opt = AdamW(gpt.parameters(), lr=1e-2)
@@ -1054,6 +1063,8 @@ def _workloads():
             out += [p.numpy() for p in gpt.parameters()]
         finally:
             half.set_matmul(previous)
+            for name, value in saved.items():
+                setattr(half, name, value)
     # 第 6 版:GPT 里走不到的两种按列求和一次做完(column_sum_once、带 gz 的 linear_grad),直接调第 3 层
     from opencuda import layer3_half as lh
     g = Tensor.from_numpy(r.standard_normal((300, 33)).astype(np.float32))
@@ -1061,6 +1072,16 @@ def _workloads():
     out.append(rt.to_host(lh.column_sum(g.buf, 300, 33, 0.5, once=True), np.float32, 33))
     g16, gz, db = lh.linear_grad(g.buf, 300, 33, y=yv.buf, write_gz=True, scale=0.5, once=True)
     out += [rt.to_host(g16, np.float16, 300 * 33), rt.to_host(gz, np.float32, 300 * 33), rt.to_host(db, np.float32, 33)]
+    # 第 7 版:GPT 里(默认开关下)走不到的几种,直接调第 3 层:两轮的 column_sum_half(_x4)、掩码读 half 的 linear_grad(两轮、
+    # 一次做完)、y 只存 half 的 causal_softmax_backward(FUSE_SCORES 关着时那条路)
+    x16 = [rt.to_device(r.standard_normal((300, 33)).astype(np.float16)) for _ in range(3)]
+    y16 = rt.to_device(r.standard_normal((300, 33)).astype(np.float16))
+    out.append(rt.to_host(lh.column_sum_half(x16[0], 300, 33, 0.5), np.float32, 33))
+    out += [rt.to_host(o, np.float32, 33) for o in lh.column_sum_half_x4(x16, 300, 33, [0.5, 1.0, 2.0])]
+    for once in (False, True):
+        g16, _, db = lh.linear_grad(g.buf, 300, 33, y=y16, y_half=True, scale=0.5, once=once)
+        out += [rt.to_host(g16, np.float16, 300 * 33), rt.to_host(db, np.float32, 33)]
+    out.append(rt.to_host(lh.causal_softmax_backward(y16, yv.buf, 300, 33, 0.5, y_half=True), np.float16, 300 * 33))
     policy = MLP([4, 16, 2], seed=0)
     opt = AdamW(policy.parameters(), lr=1e-2, weight_decay=0.0)
     for _ in range(2):
