@@ -1,7 +1,8 @@
 // half.metal:混合精度训练用的矩阵乘。A、B 是 half,按 float 累加,C 是 float;可以带转置标志,可以一次算一批。
 // 第 4 层打开混合精度(layer4_half.set_matmul("half"))后,Linear 和注意力的矩阵乘、连同它们的反向,都走这里:
 // GPT 里 Linear 的前向是文件后半的 linear_half*(矩阵乘的结果在寄存器里加 bias、加残差、过 relu 再写出,见「Linear 的
-// epilogue」一节),其余是 matmul_half_*。
+// epilogue」一节),其余是 matmul_half_*。文件最后一节是 half 路径反向里的按列求和(Linear 的 db 连同 relu 掩码、转 half
+// 一遍做完,LayerNorm 的 dγ、dβ,梯度缩放除回去的那一乘),见「反向的按列求和」。
 // 和阶梯第 7 级 matmul_mpp_half(matmul_mpp.metal)是同一个 Metal 4 的 matmul2d,配置一样;多出来的是转置和批量。
 // 要按 Metal 语言 4.0 编译。float → half 的转换不在这里,用 matmul_mpp.metal 的 float_to_half。
 //
@@ -212,9 +213,11 @@ kernel void linear_half_bias_res_relu_h16(LINEAR_DIMS, BIAS_ARG, device const fl
                                           device float* C [[buffer(7)]], device half* C16 [[buffer(8)]], LINEAR_BID)
 { linear_tile<true, true, true, true>(M, N, K, A, B, bias, res, C, C16, bid); }
 
-// out = s·x,一个线程一个元素。混合精度的反向从「loss 的梯度 = S」起步,参数拿到梯度时用它乘 1/S 换回来
+// out = s·x,一个线程一个元素。混合精度的反向从「loss 的梯度 = S」起步,参数拿到梯度时乘 1/S 换回来
 // (见 layer4_half.py)。S 是 2 的幂,所以乘法是精确的,除非结果小到 float 的非规格化数。CUDA kernel 里是同样的一行
 // if (i < n) out[i] = s * x[i];(这个文件在方言测试的跳过表里,没有逐位对过),主机端一句算完的是 cublasSscal。
+// 大部分参数的梯度不再用它:乘 1/S 并进了产出梯度的那个求和的最后一轮(下面 column_sum_scale 的 s),只有不拆 K 的
+// 权重梯度(大配置的 fc、out)和叶子收到的其他梯度还单独乘一次。
 kernel void scale(constant uint&      n   [[buffer(0)]],
                   constant float&     s   [[buffer(1)]],
                   device const float* x   [[buffer(2)]],
@@ -222,4 +225,226 @@ kernel void scale(constant uint&      n   [[buffer(0)]],
                   uint i [[thread_position_in_grid]])
 {
     if (i < n) out[i] = s * x[i];
+}
+
+// ---------------------------------------------------------------- 反向的按列求和(column_sum_scale、linear_grad*、layernorm_*)
+//
+// 反向里要按列求和的有三处:Linear 的 db = gz 按列加,LayerNorm 的 dγ = Σ dy·x̂、dβ = Σ dy,拆 K 时 8 段部分和相加。
+// 分段和 bias.metal 的 column_sum 完全一样(每列 256 行一段,一个线程从上往下加一段,写出 [段数 × cols] 的部分和,
+// 第 3 层一轮轮做到只剩一段),所以每个和、每个部分和都和 column_sum 逐位相同。不同的是三处:
+//
+// 1. 读法。column_sum 的一个线程每次读一个数、加上去、再读下一个。行数 4096、128 列时第一轮只有 16 × 128 = 2048 个线程
+//    (8 个 256 线程的 threadgroup,M5 Max 的 40 个核大多闲着),每个线程顺着读 256 次,读的延迟藏不住:2026-12-04 在
+//    M5 Max 上量,这一轮 118 µs,搬的字节只要 5 µs;小配置一步训练里这个形状的 column_sum 占 GPU 时间约三成。这里每次先把
+//    U = 16 行的数读进寄存器(16 个读同时在路上),再按行号从小到大一个个加。加法的顺序和一行行读时一模一样,结果逐位相同;
+//    同一个形状 9 µs 左右。不满 16 行的尾巴一行行来。threadgroup 用 128 个线程(线程多少不影响谁加哪几个数,只影响
+//    分到几个核;128 和 64、256 相比在几个形状上互有快慢,差别在一成以内)。
+// 2. 并进 Linear 反向的第一遍(linear_grad*)。不并的话 relu 层是「relu_backward 读 grad 和输出、写 gz → float_to_half 读 gz
+//    写 half → column_sum 再读一遍 gz」;这里一个线程读进 grad(relu 时连同前向的输出 y),套掩码(y > 0 才放行,和
+//    relu_backward 一样),写出 half 的 g16(给 dx、dW 两个矩阵乘),顺手把这一段加进部分和。只有残差那一路还要 float 的 gz
+//    时才写它(_gz;不过 relu 时那一路的梯度就是 grad 本身,不用写)。
+// 3. 最后一轮乘 s(column_sum_scale 和 linear_grad* 的 s):混合精度的梯度缩放除回去那一步(原来是 scale 单独一次 launch)。
+//    s = 1 时原样写出(不乘);只有求和的最后一轮(段数 = 1)才传 1/S。S 是 2 的幂,「加完再乘」和「加完、写出、再用 scale 乘」
+//    算的是同一个乘法,逐位相同;乘在前几轮的话,部分和小到 float 的非规格化区时会差在末位(测试专门钉住这一点)。
+//
+// layernorm_param_grads 把 dγ、dβ 的第一轮合成一个 kernel:x̂ = (x - μ)·rstd 照 layernorm_backward 的写法现算,dy·x̂ 单独
+// 一句算完再加(同一句里写成 acc += dy·x̂ 的话,编译器可以把乘加合成一次 FMA,少舍入一次,就和先写出 dy·x̂ 再加的不一样了)。
+// 于是 LayerNorm 的反向不用再写出、读回 dy·x̂ 那一整块(layernorm_backward_dx 就是不写它的 layernorm_backward)。
+//
+// 等价的 CUDA 写法(这个文件在方言测试的跳过表里,下面没有逐位对过;U 行先读后加的写法略去,只写加法顺序):
+//
+//   __global__ void linear_grad_relu(unsigned int rows, unsigned int cols, float s, const float* grad,
+//                                    const float* y, __half* g16, float* part)
+//   {
+//       unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;   // 第 i / cols 段的第 i % cols 列
+//       unsigned int segments = (rows + 255) / 256;
+//       if (i >= segments * cols) return;
+//       unsigned int first = i / cols * 256, c = i % cols;
+//       unsigned int end = first + 256;
+//       if (end > rows) end = rows;
+//       float acc = 0.0f;
+//       for (unsigned int r = first; r < end; ++r) {
+//           float v = y[r * cols + c] > 0.0f ? grad[r * cols + c] : 0.0f;
+//           g16[r * cols + c] = __float2half(v);
+//           acc += v;
+//       }
+//       part[i] = s == 1.0f ? acc : acc * s;
+//   }
+//
+//   linear_grad_relu<<<((rows + 255) / 256 * cols + 127) / 128, 128>>>(rows, cols, s, d_grad, d_y, d_g16, d_part);
+//
+// cuBLASLt 里和 linear_grad* 最像的是 epilogue CUBLASLT_EPILOGUE_DRELU_BGRAD(relu 的梯度和 bias 的梯度一次出),但它挂在
+// 一次矩阵乘的输出上、掩码另给,这里是在两个矩阵乘之前单独一遍;对照的原文见 layer3_half.linear_grad。
+
+constant constexpr uint SEG = 256;   // 每段 256 行,和 bias.metal 的 column_sum 一样(段长一变,加法顺序就变)
+constant constexpr uint U = 16;      // 一次先读 16 行进寄存器
+
+// 第 i 个线程:第 i / cols 段、第 i % cols 列。in 是要按列加的数(Linear 反向时是 grad);RELU 时用 y > 0 当掩码;
+// GZ、H16 时把套过掩码的值写进 gz(float)、g16(half)。out[i] 是这一段的和,s ≠ 1 时乘上 s。
+template <bool RELU, bool GZ, bool H16>
+static void column_pass(uint rows, uint cols, float s, device const float* in, device const float* y,
+                        device half* g16, device float* gz, device float* out, uint i)
+{
+    uint segments = (rows + SEG - 1) / SEG;
+    if (i >= segments * cols) return;
+    uint first = i / cols * SEG, c = i % cols;
+    uint end = first + SEG;
+    if (end > rows) end = rows;
+    float acc = 0.0f;
+    uint r = first;
+    for (; r + U <= end; r += U) {
+        float v[U];
+        for (uint k = 0; k < U; ++k) {           // 先读:16 个读一起发出去
+            uint at = (r + k) * cols + c;
+            v[k] = in[at];
+            if (RELU) v[k] = y[at] > 0.0f ? v[k] : 0.0f;
+        }
+        for (uint k = 0; k < U; ++k) {           // 再按行号从小到大加,顺序和一行行读时一样
+            uint at = (r + k) * cols + c;
+            if (GZ)  gz[at] = v[k];
+            if (H16) g16[at] = half(v[k]);
+            acc += v[k];
+        }
+    }
+    for (; r < end; ++r) {                       // 不满 16 行的尾巴
+        uint at = r * cols + c;
+        float v = in[at];
+        if (RELU) v = y[at] > 0.0f ? v : 0.0f;
+        if (GZ)  gz[at] = v;
+        if (H16) g16[at] = half(v);
+        acc += v;
+    }
+    out[i] = s == 1.0f ? acc : acc * s;
+}
+
+#define PASS_DIMS constant uint& rows [[buffer(0)]], constant uint& cols [[buffer(1)]], constant float& s [[buffer(2)]]
+#define PASS_I    uint i [[thread_position_in_grid]]
+// 按列求和的一轮,最后一轮可以顺手乘 s。和 column_sum 一样,第 3 层一轮轮调它。
+kernel void column_sum_scale(PASS_DIMS, device const float* in [[buffer(3)]], device float* out [[buffer(4)]], PASS_I)
+{ column_pass<false, false, false>(rows, cols, s, in, nullptr, nullptr, nullptr, out, i); }
+// Linear 反向的第一遍:不带 relu(只写 g16)、带 relu(读 y 当掩码)、带 relu 并写出 float 的 gz(残差那一路要)。
+kernel void linear_grad(PASS_DIMS, device const float* grad [[buffer(3)]], device half* g16 [[buffer(4)]],
+                        device float* part [[buffer(5)]], PASS_I)
+{ column_pass<false, false, true>(rows, cols, s, grad, nullptr, g16, nullptr, part, i); }
+kernel void linear_grad_relu(PASS_DIMS, device const float* grad [[buffer(3)]], device const float* y [[buffer(4)]],
+                             device half* g16 [[buffer(5)]], device float* part [[buffer(6)]], PASS_I)
+{ column_pass<true, false, true>(rows, cols, s, grad, y, g16, nullptr, part, i); }
+kernel void linear_grad_relu_gz(PASS_DIMS, device const float* grad [[buffer(3)]], device const float* y [[buffer(4)]],
+                                device half* g16 [[buffer(5)]], device float* gz [[buffer(6)]], device float* part [[buffer(7)]],
+                                PASS_I)
+{ column_pass<true, true, true>(rows, cols, s, grad, y, g16, gz, part, i); }
+
+// LayerNorm 的 dγ、dβ 的第一轮:part_g[i] = Σ dy·x̂,part_b[i] = Σ dy(这一段、这一列),各自 s ≠ 1 时乘 s。分段、顺序同上。
+kernel void layernorm_param_grads(constant uint&      rows   [[buffer(0)]],
+                                  constant uint&      cols   [[buffer(1)]],
+                                  constant float&     s_g    [[buffer(2)]],
+                                  constant float&     s_b    [[buffer(3)]],
+                                  device const float* x      [[buffer(4)]],
+                                  device const float* mean   [[buffer(5)]],
+                                  device const float* rstd   [[buffer(6)]],
+                                  device const float* dy     [[buffer(7)]],
+                                  device float*       part_g [[buffer(8)]],
+                                  device float*       part_b [[buffer(9)]],
+                                  uint i [[thread_position_in_grid]])
+{
+    uint segments = (rows + SEG - 1) / SEG;
+    if (i >= segments * cols) return;
+    uint first = i / cols * SEG, c = i % cols;
+    uint end = first + SEG;
+    if (end > rows) end = rows;
+    float acc_g = 0.0f, acc_b = 0.0f;
+    uint r = first;
+    for (; r + U <= end; r += U) {
+        float d[U], xhat[U];
+        for (uint k = 0; k < U; ++k) {
+            uint at = (r + k) * cols + c;
+            d[k] = dy[at];
+            xhat[k] = (x[at] - mean[r + k]) * rstd[r + k];   // 和 layernorm_backward 同一句
+        }
+        for (uint k = 0; k < U; ++k) {
+            float p = d[k] * xhat[k];                         // 单独一句:不和下面的加法合成 FMA
+            acc_g += p;
+            acc_b += d[k];
+        }
+    }
+    for (; r < end; ++r) {
+        uint at = r * cols + c;
+        float d = dy[at];
+        float xhat = (x[at] - mean[r]) * rstd[r];
+        float p = d * xhat;
+        acc_g += p;
+        acc_b += d;
+    }
+    part_g[i] = s_g == 1.0f ? acc_g : acc_g * s_g;
+    part_b[i] = s_b == 1.0f ? acc_b : acc_b * s_b;
+}
+
+// LayerNorm 反向的 dx,和 layernorm.metal 的 layernorm_backward 是同一套算法、一字不差的写法,逐位相同,多两个开关:
+//   XHAT:照旧写出每格的 dy·x̂(给 column_sum 求 dγ);不写的版本(layernorm_backward_dx*)配上面的 layernorm_param_grads 用。
+//   RES:另收一块 res(x 从别的路已经收到的梯度:残差连接汇合处),写出 res + dx。和「先写出 dx、再 add(res, dx)」逐位相同
+//        (dx 那一句单独算完再加,不和加法合成 FMA),省掉单独那次 add 的一写两读。
+template <bool RES, bool XHAT>
+static void ln_backward(uint rows, uint cols, device const float* x, device const float* gamma, device const float* mean,
+                        device const float* rstd, device const float* dy, device const float* res, device float* dx,
+                        device float* dy_xhat, uint r)
+{
+    if (r >= rows) return;
+    uint o = r * cols;
+    float a = 0.0f, b = 0.0f;
+    for (uint j = 0; j < cols; ++j) {
+        float xhat = (x[o + j] - mean[r]) * rstd[r];
+        a += dy[o + j] * gamma[j];
+        b += dy[o + j] * gamma[j] * xhat;
+    }
+    a = a / (float)cols;
+    b = b / (float)cols;
+    for (uint j = 0; j < cols; ++j) {
+        float xhat = (x[o + j] - mean[r]) * rstd[r];
+        float d = rstd[r] * (dy[o + j] * gamma[j] - a - xhat * b);
+        if (RES) d = res[o + j] + d;
+        dx[o + j] = d;
+        if (XHAT) dy_xhat[o + j] = dy[o + j] * xhat;
+    }
+}
+
+#define LN_DX_ARGS constant uint& rows [[buffer(0)]], constant uint& cols [[buffer(1)]], device const float* x [[buffer(2)]], \
+                   device const float* gamma [[buffer(3)]], device const float* mean [[buffer(4)]], \
+                   device const float* rstd [[buffer(5)]], device const float* dy [[buffer(6)]]
+kernel void layernorm_backward_dx(LN_DX_ARGS, device float* dx [[buffer(7)]], uint r [[thread_position_in_grid]])
+{ ln_backward<false, false>(rows, cols, x, gamma, mean, rstd, dy, nullptr, dx, nullptr, r); }
+kernel void layernorm_backward_dx_res(LN_DX_ARGS, device const float* res [[buffer(7)]], device float* dx [[buffer(8)]],
+                                      uint r [[thread_position_in_grid]])
+{ ln_backward<true, false>(rows, cols, x, gamma, mean, rstd, dy, res, dx, nullptr, r); }
+kernel void layernorm_backward_res(LN_DX_ARGS, device const float* res [[buffer(7)]], device float* dx [[buffer(8)]],
+                                   device float* dy_xhat [[buffer(9)]], uint r [[thread_position_in_grid]])
+{ ln_backward<true, true>(rows, cols, x, gamma, mean, rstd, dy, res, dx, dy_xhat, r); }
+
+// dC = res + A·Bᵀ(matmul_half_nt 的结果在寄存器里先加上 res 再写出,和上面 Linear 的 epilogue 同样的写法):Linear 反向的
+// dx = dC·Wᵀ 要累加到 x 已经收到的梯度上时(注意力里 q、k、v 三个 Linear 共用同一个输入),省掉单独那次 add。
+// A 是 M×K、B 存成 N×K(取转置)的 half,res、C 是 M×N 的 float。和 matmul_half_nt 写出 C、再 add(res, C) 逐位相同。
+kernel void matmul_half_nt_res(constant uint& M [[buffer(0)]], constant uint& N [[buffer(1)]], constant uint& K [[buffer(2)]],
+                               device half* A [[buffer(3)]], device half* B [[buffer(4)]], device const float* res [[buffer(5)]],
+                               device float* C [[buffer(6)]], uint2 bid [[threadgroup_position_in_grid]])
+{
+    int row0 = int(bid.y) * TM, col0 = int(bid.x) * TN;
+    if (row0 >= int(M) || col0 >= int(N)) return;   // 多发的:整组返回
+    using E = dextents<int32_t, 2>;
+    tensor<device half, E, tensor_inline> tA(A, E(K, M));
+    tensor<device half, E, tensor_inline> tB(B, E(K, N));   // 存成 N 行 K 列,取转置
+    constexpr auto desc = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, true);
+    matmul2d<desc, execution_simdgroups<SIMDGROUPS>> op;
+    auto a = tA.slice(0, row0);
+    auto b = tB.slice(0, col0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    op.run(a, b, acc);
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto idx = acc.get_multidimensional_index(i);   // [0] 是列,[1] 是行(块内)
+        uint row = uint(row0 + int(idx[1])), col = uint(col0 + int(idx[0]));
+        if (row >= M || col >= N) continue;
+        uint at = row * N + col;
+        C[at] = res[at] + acc[i];
+    }
 }

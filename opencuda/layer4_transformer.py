@@ -6,6 +6,8 @@
 
 GPT 里的 Linear 都经 linear(layer, x, relu, residual) 调:残差的加法、MLP 的 relu 并进各自的 Linear,
 混合精度("half")时合成一次 launch(见 linear),别的后端就是 layer(x)、add、relu 分开做,和以前逐位相同。
+LayerNorm、位置嵌入的反向闭包在混合精度时把求和交给 layer4_half(逐位相同,读写少一些),并且认 backward() 给的两个提示
+(除回缩放的那一乘、汇合处已有的梯度,见 layer4_half.with_hints);别的后端照旧。
 
 和 PyTorch 不同的地方:
 * 词嵌入不是查表,而是 one-hot 乘嵌入表(见 GPT.__call__)。
@@ -76,9 +78,16 @@ def add_position(x, table, batch):
     if rows != batch * T or table.shape[1] != width or T > table.shape[0]:
         raise ValueError(f"x {x.shape}、batch {batch} 和位置表 {table.shape} 对不上")
 
-    def backward(grad):
-        return (grad if x.requires_grad else None,
-                blas.column_sum(grad, batch, T * width) if table.requires_grad else None)
+    def backward(grad, unscale_for=None, pending=None):
+        if not half.half_backward():
+            return (grad if x.requires_grad else None,
+                    blas.column_sum(grad, batch, T * width) if table.requires_grad else None)
+        # 混合精度:求和交给 layer4_half.column_sum,unscale_for 的那一乘并进它的最后一轮(两个提示见 layer4_half.with_hints)
+        fx, ft = unscale_for or (None, None)
+        dx = half.unscaled(grad, x.size, fx) if x.requires_grad else None
+        dtable = half.column_sum(grad, batch, T * width, ft) if table.requires_grad else None
+        return half.plus_pending(pending, 0, dx, x.size), half.plus_pending(pending, 1, dtable, table.size)
+    half.with_hints(backward)
     out = _result(blas.add_bias(x.buf, table.buf, batch, T * width), x.shape, (x, table), backward)
     if out.requires_grad and table.requires_grad and T != table.shape[0]:
         raise ValueError(f"序列长 {T} 比位置表短({table.shape[0]} 行),这时求不了位置表的梯度,请在 no_grad() 里用")
@@ -91,9 +100,13 @@ def layer_norm(x, gamma, beta):
     rows, cols = x.shape
     y, mean, rstd = lt.layer_norm(x.buf, gamma.buf, beta.buf, rows, cols)
 
-    def backward(grad):
-        dx, dgamma, dbeta = lt.layer_norm_backward(x.buf, gamma.buf, mean, rstd, grad, rows, cols)
+    def backward(grad, unscale_for=None, pending=None):
+        if half.half_backward():   # 混合精度:见 layer4_half.layer_norm_backward(逐位相同,少搬字节,并进 1/S 和汇合处的加法)
+            dx, dgamma, dbeta = half.layer_norm_backward(x.buf, gamma.buf, mean, rstd, grad, rows, cols, unscale_for, pending)
+        else:
+            dx, dgamma, dbeta = lt.layer_norm_backward(x.buf, gamma.buf, mean, rstd, grad, rows, cols)
         return tuple(d if t.requires_grad else None for d, t in zip((dx, dgamma, dbeta), (x, gamma, beta)))
+    half.with_hints(backward)
     return _result(y, x.shape, (x, gamma, beta), backward)
 
 

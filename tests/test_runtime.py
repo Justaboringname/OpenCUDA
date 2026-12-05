@@ -934,7 +934,8 @@ def test_host_write_to_reused_buffer_waits_for_pending_work(batch16, how):
 
 
 def _workloads():
-    """毒化测试用的几样训练:MNIST 那样的 MLP 走 3 步 SGD;小 GPT 走 3 步 AdamW(naive 和 half 各一次);
+    """毒化测试用的几样训练:MNIST 那样的 MLP 走 3 步 SGD;小 GPT 走 3 步 AdamW(naive 和 half 各一次,half 另有一次
+    batch 20,320 行:反向的按列求和要两轮,linear_grad 等的部分和、第二轮也拿到带旧数据的 buffer);
     强化学习 2 次更新。返回每一步的 loss 和最后的全部参数。数据是随机的,不读 data/。"""
     from opencuda import layer4_half as half
     from opencuda.layer4_autograd import Tensor, cross_entropy
@@ -952,12 +953,12 @@ def _workloads():
         opt.step()
         out.append(loss.numpy())
     out += [p.numpy() for p in mlp.parameters()]
-    for mode in ("naive", "half"):
+    for mode, batch in (("naive", 4), ("half", 4), ("half", 20)):
         previous = half.set_matmul(mode)
         try:
             gpt = GPT(11, 16, width=32, heads=4, layers=2, seed=1)
             opt = AdamW(gpt.parameters(), lr=1e-2)
-            idx, t = r.integers(0, 11, (4, 16)), Tensor.from_numpy(r.integers(0, 11, 64).astype(np.uint32))
+            idx, t = r.integers(0, 11, (batch, 16)), Tensor.from_numpy(r.integers(0, 11, 16 * batch).astype(np.uint32))
             for _ in range(3):
                 loss = cross_entropy(gpt(idx), t)
                 loss.backward()

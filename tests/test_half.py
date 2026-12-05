@@ -10,6 +10,9 @@
    整个小 GPT 的 loss 和每个参数的梯度和 MLX(float64)比;训练可复现、第 2 层的缓存开不开逐位相同;不漏显存。
    拆 K 什么时候拆、拆了的梯度和不拆的比;融合的 Linear 和不融合的逐位相同(含 relu 输入是 NaN、±inf 的格子),
    GPT 训练每一步的 loss 也逐位相同;融合时真的只发了融合的 kernel,no_grad() 里不写 half 副本。
+4. 反向少搬字节(half.metal 最后一节、layer3_half 的 column_sum / linear_grad / layer_norm_backward、layer4_half 的六个开关):
+   新 kernel 和它们取代的那串旧 kernel 逐位比、和 numpy 比、哨兵尾巴、连发 100 次、缓存里的旧 buffer;缩放只乘在最后一轮;
+   每个开关真的改变了发射的 kernel、开不开逐位相同;参数用两次、同一个输入出现两次、pending 经过每种闭包。
 
 half 输入的矩阵乘误差照 test_matmul_ladder.py 开头的两步推导:输入的舍入让参照也做一遍(numpy 的 astype(np.float16)
 和 GPU 的 float_to_half 逐位相同),剩下的只有 K 项 float 累加,|C - Ah·Bh| ≤ γ_K·(|Ah|·|Bh|),γ_K = K·u/(1 - K·u),u = 2⁻²⁴。
@@ -329,22 +332,30 @@ def test_layer3_linear_checks_sizes():
         lh.linear(a, b, 3, 5, 4, residual=rt.to_device(np.zeros(14, np.float32)))
 
 
+@pytest.mark.parametrize("fast", [False, True])
 @pytest.mark.parametrize("K", [8, 1000, 4096, 16384])
-def test_layer3_split_k(K, launches):
-    """拆 K:A 存成 K×M、B 存成 K×N,切成 8 段当一批算(matmul_half_tn,grid 第三维是 8)、再 column_sum 加起来。
+def test_layer3_split_k(K, fast, launches):
+    """拆 K:A 存成 K×M、B 存成 K×N,切成 8 段当一批算(matmul_half_tn,grid 第三维是 8)、再按列加起来(fast 时用
+    half.metal 的 column_sum_scale,否则 bias.metal 的 column_sum,两者逐位相同)。
     和 numpy 比照文件开头的 γ_K 界(任何加法顺序都在这个界里);和不拆的比,两者各自离精确值不超过 γ_K·(|A|·|B|),
-    所以相差不超过两倍。K = 8 时每段只有 1 项。"""
+    所以相差不超过两倍。K = 8 时每段只有 1 项。带 scale(2 的幂)时结果正好是不带的 scale 倍。"""
     M, N = 70, 130
     A, B = rand(K, M).astype(np.float16), rand(K, N).astype(np.float16)
     a, b = rt.to_device(A), rt.to_device(B)
     launches.clear()
-    c = lh.matmul(a, b, 1, M, N, K, trans_a=True, split=8)
-    assert [name for name, _ in launches] == ["matmul_half_tn", "column_sum"]
+    c = lh.matmul(a, b, 1, M, N, K, trans_a=True, split=8, fast=fast)
+    assert [name for name, _ in launches] == ["matmul_half_tn", "column_sum_scale" if fast else "column_sum"]
     assert launches[0][1] == (3, 2, 8)
     got = blas.download(c, np.float32, (M, N))
     check_half_product(got, A.T, B)
     plain = blas.download(lh.matmul(a, b, 1, M, N, K, trans_a=True), np.float32, (M, N))
     assert np.all(np.abs(got - plain) <= 2 * gamma(K) * ref64(np.abs(A.T), np.abs(B)))
+    other = blas.download(lh.matmul(a, b, 1, M, N, K, trans_a=True, split=8, fast=not fast), np.float32, (M, N))
+    assert_bitwise(got, other)
+    launches.clear()
+    scaled = blas.download(lh.matmul(a, b, 1, M, N, K, trans_a=True, split=8, scale=2.0 ** -14, fast=fast), np.float32, (M, N))
+    assert [name for name, _ in launches] == ["matmul_half_tn", "column_sum_scale"]   # 乘 scale 的那一轮总是它
+    assert_bitwise(scaled, got * np.float32(2.0 ** -14))
 
 
 def test_layer3_split_k_rejects_other_shapes():
@@ -405,9 +416,12 @@ def test_op_vjp_with_half_rounding(case, half_mode):
         check_half_product(dB, op(h(A3), True), h(R))                                          # dB = Aᵀ·R
 
 
-def test_half_copies_converted_once(half_mode, monkeypatch):
+@pytest.mark.parametrize("reuse", [False, True])
+def test_half_copies_converted_once(reuse, half_mode, monkeypatch):
     """激活 x(relu 的输出,要梯度、不是叶子)的 half 副本只转一次:喂给三个矩阵乘(像 q、k、v),前向反向都用它。
-    参数每次用时现转;梯度每个闭包转一次。x.buf 被整块换掉时重转。"""
+    参数在前向用时现转(不缓存在叶子上);梯度每个闭包转一次。REUSE_HALF 时反向直接用前向转好的那份参数副本(闭包捕获),
+    关掉时反向再给参数现转一次(以前的做法)。x.buf 被整块换掉时重转。"""
+    monkeypatch.setattr(half, "REUSE_HALF", reuse)
     converted = []
     real = lh.to_half
     monkeypatch.setattr(lh, "to_half", lambda buf, n: converted.append(n) or real(buf, n))
@@ -417,10 +431,26 @@ def test_half_copies_converted_once(half_mode, monkeypatch):
     assert converted == [640, 128, 128, 128]                    # x 一次,三个参数各一次
     for out in outs:
         out._backward(blas.upload(rand(40, 8)))
-    assert converted[4:] == [320, 128] * 3                     # 每个闭包:梯度一次、参数一次(算 dx 要);x 用缓存
+    per_closure = [320] if reuse else [320, 128]               # 梯度一次;关掉 REUSE_HALF 时参数再一次(算 dx 要);x 用缓存
+    assert converted[4:] == per_closure * 3
+    assert all(W._half is None for W in Ws)                     # 参数的副本从来不挂在叶子上
     x.buf = blas.upload(rand(40, 16))
     matmul(x, Ws[0])
-    assert converted[10:] == [640, 128]
+    assert converted[4 + 3 * len(per_closure):] == [640, 128]
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_reused_weight_copy_is_the_forward_one(reuse, half_mode, monkeypatch):
+    """REUSE_HALF 时反向的 dx = dC·Wᵀ 用的是前向那一刻的 W(闭包捕获的副本):建图之后把 W 原地改掉再反向,dx 仍按旧 W 算
+    (这才是前向那个函数的梯度);关掉时反向现转,用的是改过的 W(以前的行为,CLAUDE.md 记过「原地更新没有版本检查」)。"""
+    monkeypatch.setattr(half, "REUSE_HALF", reuse)
+    X, W0, R = rand(40, 16), rand(16, 8), rand(40, 8)
+    x, W = Tensor.from_numpy(X, requires_grad=True), Tensor.from_numpy(W0, requires_grad=True)
+    out = matmul(x, W)
+    rt.memcpy_htod(W.buf, W0 * np.float32(3.0))                 # 原地改参数(像优化器那样,buffer 还是同一块)
+    dx = blas.download(out._backward(blas.upload(R))[0], np.float32, (40, 16))
+    used = W0 if reuse else W0 * np.float32(3.0)
+    check_half_product(dx[None], h(R)[None], h(used).T[None])
 
 
 def test_gradient_scaling_recovers_underflowing_gradients(half_mode, monkeypatch):
@@ -733,17 +763,26 @@ def test_half_training_does_not_leak(half_mode):
 
 # ---------------------------------------------------------------- 拆 K:权重梯度 Aᵀ·dC
 
+def summing(names):
+    """launch 的名字里有没有按列求和(bias.metal 的 column_sum 或 half.metal 的 column_sum_scale)。"""
+    return any(name in ("column_sum", "column_sum_scale") for name in names)
+
+
+@pytest.mark.parametrize("fast", [False, True])
 @pytest.mark.parametrize("rows,split", [(48, True), (8, True), (50, False), (4, False)])
-def test_weight_grad_splits_only_when_rows_divide_by_8(rows, split, half_mode, launches):
-    """matmul 的反向里 dW = xᵀ·dC 的 K 是行数:能被 8 整除才拆(matmul_half_tn 的 grid 第三维是 8,后面跟一次 column_sum),
-    否则一次算完。dx = dC·Wᵀ(matmul_half_nt)从来不拆。"""
+def test_weight_grad_splits_only_when_rows_divide_by_8(rows, split, fast, half_mode, launches, monkeypatch):
+    """matmul 的反向里 dW = xᵀ·dC 的 K 是行数:能被 8 整除才拆(matmul_half_tn 的 grid 第三维是 8,后面跟一次按列求和:
+    FAST_COLSUM 时是 column_sum_scale,关掉时是 column_sum),否则一次算完。dx = dC·Wᵀ(matmul_half_nt)从来不拆。"""
+    monkeypatch.setattr(half, "FAST_COLSUM", fast)
     x = Tensor.from_numpy(rand(rows, 16), requires_grad=True)
     out = matmul(x, Tensor.from_numpy(rand(16, 8), requires_grad=True))
     launches.clear()
     out._backward(blas.upload(rand(rows, 8)))
     assert [grid for name, grid in launches if name == "matmul_half_tn"] == [(1, 1, 8 if split else 1)]
     assert [grid for name, grid in launches if name == "matmul_half_nt"] == [(1, 1, 1)]
-    assert ("column_sum" in [name for name, _ in launches]) == split
+    names = [name for name, _ in launches]
+    assert summing(names) == split
+    assert ("column_sum_scale" if fast else "column_sum") in names or not split
 
 
 @pytest.mark.parametrize("width,out,split", [(384, 448, True), (448, 448, False), (64, 3072, True), (64, 3136, False)])
@@ -756,7 +795,7 @@ def test_weight_grad_does_not_split_large_outputs(width, out, split, half_mode, 
     launches.clear()
     result._backward(blas.upload(rand(16, out)))
     assert [grid for name, grid in launches if name == "matmul_half_tn"] == [(-(-out // 64), -(-width // 64), 8 if split else 1)]
-    assert ("column_sum" in [name for name, _ in launches]) == split
+    assert summing([name for name, _ in launches]) == split
 
 
 def test_no_split_for_attention_bmm_or_when_switched_off(half_mode, launches, monkeypatch):
@@ -766,7 +805,7 @@ def test_no_split_for_attention_bmm_or_when_switched_off(half_mode, launches, mo
         launches.clear()
         out._backward(blas.upload(rand(3, 16, 16)))
         assert {grid[2] for name, grid in launches if name.startswith("matmul_half")} == {3}
-        assert "column_sum" not in [name for name, _ in launches]
+        assert not summing([name for name, _ in launches])
     monkeypatch.setattr(half, "SPLIT_K", 1)
     out = matmul(Tensor.from_numpy(rand(48, 16), requires_grad=True), Tensor.from_numpy(rand(16, 8), requires_grad=True))
     launches.clear()
@@ -897,3 +936,506 @@ def test_gpt_training_fused_matches_unfused_bitwise(split, half_mode, monkeypatc
     assert runs[0][0] == runs[1][0]
     for a, b in zip(runs[0][1], runs[1][1]):
         assert_bitwise(a, b)
+
+
+# ================================================================== 4. 反向少搬字节(half.metal 的「反向的按列求和」等)
+# 每个新 kernel:和它取代的那串旧 kernel 逐位比(随机 float,加法顺序、FMA 合并一变就差在末位),和 numpy 比(小整数时精确),
+# 输出后面带哨兵尾巴、grid 多发一个 block,连发 100 次结果不变,输出拿缓存里带旧数据的 buffer 也对。
+# 第 4 层:六个开关(FUSE_GRAD、FOLD_UNSCALE、REUSE_HALF、FUSE_LN_GRAD、FAST_COLSUM、ABSORB_ADD)各自真的起作用
+# (看发了哪些 kernel),开不开逐位相同。
+
+SWITCHES = ("FUSE_GRAD", "FOLD_UNSCALE", "REUSE_HALF", "FUSE_LN_GRAD", "FAST_COLSUM", "ABSORB_ADD")
+COLSUM_SHAPES = [(1, 1), (1, 130), (17, 1), (17, 33), (255, 7), (256, 129), (257, 3), (300, 81), (4111, 5)]
+f32 = np.float32
+
+
+def half_kernel(name):
+    return rt.load_module("half.metal", rt.LANGUAGE_VERSION_4_0).kernel(name)
+
+
+def half_with_tail(count, tail):
+    return rt.to_device(np.full(count + tail, HALF_SENTINEL, np.float16))
+
+
+def assert_half_tail(buf, count, tail):
+    assert np.all(rt.to_host(buf, np.float16, count + tail)[count:] == HALF_SENTINEL)
+
+
+def specials(shape, seed):
+    """标准正态的 float32,夹几个 NaN、±inf、±0。"""
+    r = np.random.default_rng(seed)
+    x = r.standard_normal(shape).astype(np.float32)
+    flat = x.reshape(-1)
+    picks = r.choice(flat.size, size=min(flat.size, 6), replace=False)
+    flat[picks] = np.array([np.nan, np.inf, -np.inf, 0.0, -0.0, np.nan], np.float32)[:len(picks)]
+    return x
+
+
+def colsum_ref(x, rows, cols):
+    """bias.metal 的 column_sum 跑一轮(参照):返回 [段数 × cols] 的部分和。"""
+    segs = blocks_for(rows, 256)
+    out = rt.malloc(4 * segs * cols)
+    blas._kernel("bias.metal", "column_sum").launch(blocks_for(segs * cols, 256), 256, u32(rows), u32(cols), x, out)
+    return rt.to_host(out, np.float32, segs * cols)
+
+
+def segment_sums(X):
+    """numpy:每 256 行一段按列求和(整数输入时精确)。"""
+    return np.array([X[i:i + 256].sum(axis=0) for i in range(0, len(X), 256)], np.float64).reshape(-1)
+
+
+@pytest.mark.parametrize("rows,cols", COLSUM_SHAPES)
+@pytest.mark.parametrize("block", [96, 128])
+def test_column_sum_scale_kernel(rows, cols, block):
+    """column_sum_scale 一轮:随机 float 时和 bias.metal 的 column_sum(同一轮)逐位相同;小整数时和 numpy 精确相等(漏加、
+    多加一行就差一个整数)。行数含不整除 16(先读 16 行的那段)、不整除 256(段)的,行数、列数等于 1。s = 2⁻¹⁴ 时逐位等于
+    不带 s 的结果乘 s;s = 1 时原样。grid 多发一个 block,输出带哨兵尾巴。"""
+    segs = blocks_for(rows, 256)
+    tail = 2 * block
+    r = np.random.default_rng(rows * 1000 + cols)
+    for data in (r.standard_normal((rows, cols)).astype(np.float32), r.integers(-8, 9, (rows, cols)).astype(np.float32)):
+        x = rt.to_device(data)
+        got = {}
+        for s in (1.0, 2.0 ** -14):
+            out = out_with_tail(segs * cols, tail)
+            half_kernel("column_sum_scale").launch(blocks_for(segs * cols, block) + 1, block, u32(rows), u32(cols), f32(s), x, out)
+            assert_tail_untouched(out, segs * cols, tail)
+            got[s] = rt.to_host(out, np.float32, segs * cols)
+        ref = colsum_ref(x, rows, cols)
+        assert_bitwise(got[1.0], ref)
+        assert_bitwise(got[2.0 ** -14], ref * f32(2.0 ** -14))
+    np.testing.assert_array_equal(got[1.0], segment_sums(data))
+
+
+GRAD_VARIANTS = [(False, False), (True, False), (True, True)]   # (relu, gz)
+GRAD_SHAPES = [(1, 1), (1, 81), (17, 1), (300, 33), (257, 130), (4111, 7)]
+
+
+def grad_names(relu, gz):
+    return "linear_grad" + "_relu" * relu + "_gz" * gz
+
+
+@pytest.mark.parametrize("rows,cols", GRAD_SHAPES)
+@pytest.mark.parametrize("relu,gz", GRAD_VARIANTS)
+def test_linear_grad_kernel(rows, cols, relu, gz):
+    """linear_grad*:一遍读 grad(和 y),写 g16、(gz)和 db 第一轮的部分和。和分开的三个 kernel(relu_backward 拿 y 当掩码、
+    float_to_half、column_sum)逐位相同。y 里有 NaN、±inf、±0(只有 y > 0 放行),grad 里也有(放行的原样传下去)。
+    小整数的 grad 时部分和和 numpy 精确相等。s = 2⁻¹⁴ 只乘在部分和上。所有输出带哨兵尾巴,grid 多发一个 block。"""
+    n, segs, tail = rows * cols, blocks_for(rows, 256), 256
+    for G in (specials((rows, cols), 1), np.random.default_rng(2).integers(-8, 9, (rows, cols)).astype(np.float32)):
+        Y = specials((rows, cols), 3)
+        g, y = rt.to_device(G), rt.to_device(Y)
+        if relu:
+            gz_ref = rt.malloc(4 * n)
+            blas._kernel("elementwise.metal", "relu_backward").launch(blocks_for(n, 256), 256, u32(n), y, g, gz_ref)
+        else:
+            gz_ref = g
+        g16_ref = lh.to_half(gz_ref, n)
+        part_ref = colsum_ref(gz_ref, rows, cols)
+        for s in (1.0, 2.0 ** -14):
+            g16, part = half_with_tail(n, tail), out_with_tail(segs * cols, tail)
+            gz_out = out_with_tail(n, tail) if gz else None
+            args = [g] + [y] * relu + [g16] + [gz_out] * gz + [part]
+            half_kernel(grad_names(relu, gz)).launch(blocks_for(segs * cols, 128) + 1, 128, u32(rows), u32(cols), f32(s), *args)
+            assert_half_tail(g16, n, tail)
+            assert_tail_untouched(part, segs * cols, tail)
+            assert_bitwise(rt.to_host(g16, np.float16, n), rt.to_host(g16_ref, np.float16, n))
+            assert_bitwise(rt.to_host(part, np.float32, segs * cols), part_ref * f32(s))
+            if gz:
+                assert_tail_untouched(gz_out, n, tail)
+                assert_bitwise(rt.to_host(gz_out, np.float32, n), rt.to_host(gz_ref, np.float32, n))
+    want = np.where(Y > 0, G, 0.0) if relu else G   # 最后一轮的 G 是小整数
+    np.testing.assert_array_equal(rt.to_host(part, np.float32, segs * cols), segment_sums(want) * (2.0 ** -14))
+
+
+LN_SHAPES = [(1, 1), (1, 130), (17, 1), (300, 33), (257, 128), (4111, 7)]
+
+
+def ln_inputs(rows, cols, seed):
+    r = np.random.default_rng(seed)
+    X = r.standard_normal((rows, cols)).astype(np.float32)
+    mean = X.mean(axis=1).astype(np.float32)
+    rstd = (1.0 / np.sqrt(X.var(axis=1) + 1e-5)).astype(np.float32)
+    return [rt.to_device(a) for a in (X, r.standard_normal(cols).astype(np.float32), mean, rstd,
+                                       r.standard_normal((rows, cols)).astype(np.float32),
+                                       r.standard_normal((rows, cols)).astype(np.float32))]
+
+
+@pytest.mark.parametrize("rows,cols", LN_SHAPES)
+def test_layernorm_backward_kernels(rows, cols):
+    """layernorm_backward_dx、_dx_res、layernorm_backward_res、layernorm_param_grads 和 layernorm.metal 的 layernorm_backward
+    (再加 elementwise 的 add、bias.metal 的 column_sum 第一轮)逐位相同:随机 float,x̂ = (x - μ)·rstd、dy·x̂、dx 的式子照抄,
+    写法一变、或者编译器把乘加合成 FMA,就会差在末位。部分和乘 s(两个各自的 s)。所有输出带哨兵尾巴、grid 多发一个 block。"""
+    x, gamma, mean, rstd, dy, res = ln_inputs(rows, cols, rows + cols)
+    n, segs, tail = rows * cols, blocks_for(rows, 256), 256
+    dx_ref, xhat_ref = rt.malloc(4 * n), rt.malloc(4 * n)
+    blas._kernel("layernorm.metal", "layernorm_backward").launch(blocks_for(rows, 256), 256, u32(rows), u32(cols),
+                                                                  x, gamma, mean, rstd, dy, dx_ref, xhat_ref)
+    want_dx = rt.to_host(dx_ref, np.float32, n)
+    want_sum = rt.to_host(blas.add(res, dx_ref, n), np.float32, n)
+    common = (u32(rows), u32(cols), x, gamma, mean, rstd, dy)
+    grid = blocks_for(rows, 256) + 1
+    dx = out_with_tail(n, tail)
+    half_kernel("layernorm_backward_dx").launch(grid, 256, *common, dx)
+    assert_tail_untouched(dx, n, tail)
+    assert_bitwise(rt.to_host(dx, np.float32, n), want_dx)
+    dx = out_with_tail(n, tail)
+    half_kernel("layernorm_backward_dx_res").launch(grid, 256, *common, res, dx)
+    assert_tail_untouched(dx, n, tail)
+    assert_bitwise(rt.to_host(dx, np.float32, n), want_sum)
+    dx, xhat = out_with_tail(n, tail), out_with_tail(n, tail)
+    half_kernel("layernorm_backward_res").launch(grid, 256, *common, res, dx, xhat)
+    assert_tail_untouched(dx, n, tail)
+    assert_tail_untouched(xhat, n, tail)
+    assert_bitwise(rt.to_host(dx, np.float32, n), want_sum)
+    assert_bitwise(rt.to_host(xhat, np.float32, n), rt.to_host(xhat_ref, np.float32, n))
+    pg, pb = out_with_tail(segs * cols, tail), out_with_tail(segs * cols, tail)
+    half_kernel("layernorm_param_grads").launch(blocks_for(segs * cols, 128) + 1, 128, u32(rows), u32(cols),
+                                                f32(2.0 ** -14), f32(0.5), x, mean, rstd, dy, pg, pb)
+    assert_tail_untouched(pg, segs * cols, tail)
+    assert_tail_untouched(pb, segs * cols, tail)
+    assert_bitwise(rt.to_host(pg, np.float32, segs * cols), colsum_ref(xhat_ref, rows, cols) * f32(2.0 ** -14))
+    assert_bitwise(rt.to_host(pb, np.float32, segs * cols), colsum_ref(dy, rows, cols) * f32(0.5))
+
+
+@pytest.mark.parametrize("M,N,K", [(1, 1, 1), (1, 81, 7), (333, 1, 65), (130, 70, 33), (64, 64, 64), (300, 517, 5),
+                                   (1000, 200, 129)])
+def test_matmul_half_nt_res_kernel(M, N, K):
+    """matmul_half_nt_res:C = res + A·Bᵀ,和 matmul_half_nt 写出 C、再 add(res, C) 逐位相同;和 numpy 比(γ_K 界加上加法的
+    一次舍入)。grid 每一维多发一块,C 带哨兵尾巴。"""
+    r = np.random.default_rng(M + N + K)
+    A = (r.standard_normal((M, K)) * 0.5).astype(np.float16)
+    Bt = (r.standard_normal((N, K)) * 0.5).astype(np.float16)
+    R = r.standard_normal((M, N)).astype(np.float32)
+    a, b, res = rt.to_device(A), rt.to_device(Bt), rt.to_device(R)
+    tail = 64 * N + 128
+    c = out_with_tail(M * N, tail)
+    half_kernel("matmul_half_nt_res").launch((blocks_for(N, 64) + 1, blocks_for(M, 64) + 1), 128, u32(M), u32(N), u32(K),
+                                             a, b, res, c)
+    assert_tail_untouched(c, M * N, tail)
+    got = rt.to_host(c, np.float32, (M, N))
+    plain = lh.matmul(a, b, 1, M, N, K, trans_b=True)
+    assert_bitwise(got, rt.to_host(blas.add(res, plain, M * N), np.float32, (M, N)))
+    P = ref64(np.abs(A.astype(np.float64)), np.abs(Bt.astype(np.float64)).T)
+    bound = gamma(K) * P + 1.01 * 2.0 ** -24 * (P + np.abs(R))
+    assert np.all(np.abs(got - (ref64(A.astype(np.float64), Bt.astype(np.float64).T) + R)) <= bound)
+
+
+def backward_kernel_calls(seed):
+    """每个新 kernel 的一次调用(随机输入),返回 [(名字, 发射函数, 输出 buffer 的字节数列表)]:发射函数收输出 buffer。"""
+    r = np.random.default_rng(seed)
+    rows, cols, M, N, K = 300, 33, 130, 70, 33
+    n, segs = rows * cols, blocks_for(rows, 256)
+    g, y, xin = (rt.to_device(r.standard_normal(n).astype(np.float32)) for _ in range(3))
+    x, gamma, mean, rstd, dy, res = ln_inputs(rows, cols, seed)
+    a, b = rt.to_device(r.standard_normal(M * K).astype(np.float16)), rt.to_device(r.standard_normal(N * K).astype(np.float16))
+    resmm = rt.to_device(r.standard_normal(M * N).astype(np.float32))
+    pass_grid = blocks_for(segs * cols, 128)
+    calls = [("column_sum_scale", lambda o: half_kernel("column_sum_scale").launch(pass_grid, 128, u32(rows), u32(cols), f32(0.5), xin, *o),
+              [4 * segs * cols])]
+    for relu, gz in GRAD_VARIANTS:
+        nbytes = [2 * n] + [4 * n] * gz + [4 * segs * cols]
+        calls.append((grad_names(relu, gz), lambda o, relu=relu, gz=gz: half_kernel(grad_names(relu, gz)).launch(
+            pass_grid, 128, u32(rows), u32(cols), f32(0.5), g, *([y] * relu), *o), nbytes))
+    ln = (u32(rows), u32(cols), x, gamma, mean, rstd, dy)
+    calls += [("layernorm_backward_dx", lambda o: half_kernel("layernorm_backward_dx").launch(blocks_for(rows, 256), 256, *ln, *o), [4 * n]),
+              ("layernorm_backward_dx_res", lambda o: half_kernel("layernorm_backward_dx_res").launch(blocks_for(rows, 256), 256, *ln, res, *o),
+               [4 * n]),
+              ("layernorm_backward_res", lambda o: half_kernel("layernorm_backward_res").launch(blocks_for(rows, 256), 256, *ln, res, *o),
+               [4 * n, 4 * n]),
+              ("layernorm_param_grads", lambda o: half_kernel("layernorm_param_grads").launch(
+                  pass_grid, 128, u32(rows), u32(cols), f32(0.25), f32(2.0), x, mean, rstd, dy, *o), [4 * segs * cols] * 2),
+              ("matmul_half_nt_res", lambda o: half_kernel("matmul_half_nt_res").launch(
+                  (blocks_for(N, 64), blocks_for(M, 64)), 128, u32(M), u32(N), u32(K), a, b, resmm, *o), [4 * M * N])]
+    return calls
+
+
+def read_all(bufs, sizes):
+    return [rt.to_host(buf, np.uint8, size) for buf, size in zip(bufs, sizes)]
+
+
+def test_backward_kernels_repeated_without_sync():
+    """每个新 kernel 连发 100 次、各写各的输出、中间不同步:每次结果逐位相同。"""
+    for name, launch, sizes in backward_kernel_calls(7):
+        outs = [[rt.malloc(size) for size in sizes] for _ in range(100)]
+        for o in outs:
+            launch(o)
+        first = read_all(outs[0], sizes)
+        for o in outs[1:]:
+            for got, want in zip(read_all(o, sizes), first):
+                np.testing.assert_array_equal(got, want, err_msg=name)
+
+
+def test_backward_kernels_write_every_output_byte():
+    """输出拿缓存里带旧数据的 buffer(先整块填 0xFF,float、half 都是 NaN)和拿全新的(全 0)结果逐位相同:每个新 kernel
+    都把输出写满了。确认拿到的正是那几块旧 buffer。"""
+    for name, launch, sizes in backward_kernel_calls(8):
+        fresh = [rt.to_device(np.zeros(size, np.uint8)) for size in sizes]
+        launch(fresh)
+        want = read_all(fresh, sizes)
+        rt.empty_cache()
+        old = [rt.to_device(np.full(size, 0xFF, np.uint8)) for size in sizes]
+        ids = [buf._mtl for buf in old]
+        del old   # 进缓存
+        bufs = [rt.malloc(size) for size in sizes]
+        assert sorted(id(buf._mtl) for buf in bufs) == sorted(id(i) for i in ids), name
+        launch(bufs)
+        for got, w in zip(read_all(bufs, sizes), want):
+            np.testing.assert_array_equal(got, w, err_msg=name)
+
+
+# ---------------------------------------------------------------- 第 3 层
+
+@pytest.mark.parametrize("rows,cols", [(r, c) for r in (1, 17, 256, 257, 300, 4111) for c in (1, 3, 129)]
+                         + [(65537, 1), (65537, 3)])   # 三轮的情况 1、3 列就够了
+def test_layer3_column_sum(rows, cols, launches):
+    """layer3_half.column_sum 一轮轮做到只剩一段(65537 行要 3 轮):小整数时和 numpy 精确相等;随机 float 时和
+    layer3_blas.column_sum 逐位相同,fast = False 也一样;scale 只乘在最后一轮,逐位等于 blas 的结果乘 scale。
+    fast 时只发 column_sum_scale;fast = False 时只有乘 scale 的最后一轮发 column_sum_scale,其余是 column_sum。"""
+    r = np.random.default_rng(rows + cols)
+    I = r.integers(-8, 9, (rows, cols)).astype(np.float32)
+    np.testing.assert_array_equal(blas.download(lh.column_sum(blas.upload(I), rows, cols), np.float32, cols), I.sum(axis=0))
+    x = blas.upload(r.standard_normal((rows, cols)).astype(np.float32))
+    want = blas.download(blas.column_sum(x, rows, cols), np.float32, cols)
+    rounds = 1 if rows <= 256 else 2 if rows <= 65536 else 3
+    for fast in (True, False):
+        for s in (1.0, 2.0 ** -14):
+            launches.clear()
+            got = blas.download(lh.column_sum(x, rows, cols, s, fast), np.float32, cols)
+            assert_bitwise(got, want * f32(s))
+            names = [name for name, _ in launches]
+            if fast:
+                assert names == ["column_sum_scale"] * rounds
+            else:
+                assert names == ["column_sum"] * (rounds - 1) + ["column_sum_scale" if s != 1.0 else "column_sum"]
+
+
+def test_layer3_scale_lands_on_the_last_round():
+    """乘 scale 只在最后一轮:一列的第 0 行是 2¹¹⁴、第 256 行是 -2¹¹⁴(两段),scale = 2¹⁴。先加完再乘是 0;要是在第一轮就乘,
+    两段的部分和各自溢出成 ±inf,加起来是 NaN。Linear 反向的那一遍(linear_grad)同样只在最后一轮乘。
+    (梯度缩放用的是 2⁻¹⁴,乘早了是部分和掉进 float 的非规格化区、末位不同;这里用溢出,不依赖 GPU 怎么处理非规格化数。)"""
+    rows, cols = 300, 2
+    X = np.zeros((rows, cols), np.float32)
+    X[0, 0], X[256, 0] = 2.0 ** 114, -(2.0 ** 114)
+    X[:, 1] = 1.0
+    x = blas.upload(X)
+    for fast in (True, False):
+        got = blas.download(lh.column_sum(x, rows, cols, 2.0 ** 14, fast), np.float32, cols)
+        np.testing.assert_array_equal(got, [0.0, 300.0 * 2 ** 14])
+    _, _, db = lh.linear_grad(x, rows, cols, scale=2.0 ** 14)
+    np.testing.assert_array_equal(blas.download(db, np.float32, cols), [0.0, 300.0 * 2 ** 14])
+
+
+@pytest.mark.parametrize("rows,cols", [(1, 1), (17, 33), (300, 81), (4111, 129)])
+@pytest.mark.parametrize("relu,gz", GRAD_VARIANTS)
+@pytest.mark.parametrize("fast", [False, True])
+def test_layer3_linear_grad(rows, cols, relu, gz, fast, launches):
+    """layer3_half.linear_grad 和不并的做法(relu_backward、to_half、layer3_blas.column_sum,再 scale)逐位相同:g16、gz、db。
+    第一遍之后的几轮照旧(fast 时 column_sum_scale,否则 column_sum)。只有一段时 scale 直接乘在第一遍里。"""
+    r = np.random.default_rng(rows * cols)
+    G, Y = r.standard_normal((rows, cols)).astype(np.float32), r.standard_normal((rows, cols)).astype(np.float32)
+    g, y = blas.upload(G), blas.upload(Y)
+    n = rows * cols
+    gz_ref = blas.relu_backward(g, y, n) if relu else g
+    for s in (1.0, 2.0 ** -14):
+        launches.clear()
+        g16, gz_out, db = lh.linear_grad(g, rows, cols, y=y if relu else None, write_gz=gz, scale=s, fast=fast)
+        names = [name for name, _ in launches]
+        assert names[0] == grad_names(relu, gz) and len(names) == (1 if rows <= 256 else 2)
+        assert_bitwise(blas.download(g16, np.float16, n), blas.download(lh.to_half(gz_ref, n), np.float16, n))
+        assert_bitwise(blas.download(db, np.float32, cols), blas.download(blas.column_sum(gz_ref, rows, cols), np.float32, cols) * f32(s))
+        assert (gz_out is None) == (not gz)
+        if gz:
+            assert_bitwise(blas.download(gz_out, np.float32, n), blas.download(gz_ref, np.float32, n))
+    with pytest.raises(ValueError, match="不带 relu"):
+        lh.linear_grad(g, rows, cols, write_gz=True)
+
+
+@pytest.mark.parametrize("rows,cols", [(1, 1), (17, 33), (300, 128), (4111, 7)])
+@pytest.mark.parametrize("fuse", [False, True])
+@pytest.mark.parametrize("fast", [False, True])
+@pytest.mark.parametrize("with_res", [False, True])
+def test_layer3_layer_norm_backward(rows, cols, fuse, fast, with_res, launches):
+    """layer3_half.layer_norm_backward 和 layer3_transformer.layer_norm_backward(再 add 残差、再各自 scale)逐位相同。
+    fuse 时不发写 dy·x̂ 的 layernorm_backward(_res),发 layernorm_backward_dx(_res) 和 layernorm_param_grads。"""
+    from opencuda import layer3_transformer as lt
+    x, gamma, mean, rstd, dy, res = ln_inputs(rows, cols, 5)
+    n = rows * cols
+    want = lt.layer_norm_backward(x, gamma, mean, rstd, dy, rows, cols)
+    launches.clear()
+    got = lh.layer_norm_backward(x, gamma, mean, rstd, dy, rows, cols, 2.0 ** -14, 0.5, fuse=fuse, fast=fast,
+                                 residual=res if with_res else None)
+    names = [name for name, _ in launches]
+    writes_xhat = {"layernorm_backward", "layernorm_backward_res"} & set(names)   # 写出 dy·x̂ 的那两个
+    assert bool(writes_xhat) == (not fuse) and ("layernorm_param_grads" in names) == fuse
+    want_dx = blas.add(res, want[0], n) if with_res else want[0]
+    assert_bitwise(blas.download(got[0], np.float32, n), blas.download(want_dx, np.float32, n))
+    assert_bitwise(blas.download(got[1], np.float32, cols), blas.download(want[1], np.float32, cols) * f32(2.0 ** -14))
+    assert_bitwise(blas.download(got[2], np.float32, cols), blas.download(want[2], np.float32, cols) * f32(0.5))
+
+
+def test_layer3_matmul_residual():
+    """layer3_half.matmul 带 residual:和不带的结果再 add(residual, ·) 逐位相同;只收 batch 1、只转置 B、不拆 K 的形状,
+    residual 大小不对报错。"""
+    M, N, K = 150, 70, 37
+    A, Bt = rand(M, K).astype(np.float16), rand(N, K).astype(np.float16)
+    a, b, res = rt.to_device(A), rt.to_device(Bt), blas.upload(rand(M, N))
+    got = lh.matmul(a, b, 1, M, N, K, trans_b=True, residual=res)
+    want = blas.add(res, lh.matmul(a, b, 1, M, N, K, trans_b=True), M * N)
+    assert_bitwise(blas.download(got, np.float32, M * N), blas.download(want, np.float32, M * N))
+    for kwargs in (dict(trans_b=False), dict(trans_b=True, trans_a=True)):
+        with pytest.raises(ValueError, match="residual"):
+            lh.matmul(a, b, 1, M, N, K, residual=res, **kwargs)
+    with pytest.raises(ValueError, match="residual 应该有"):
+        lh.matmul(a, b, 1, M, N, K, trans_b=True, residual=blas.upload(rand(M * N - 1)))
+
+
+# ---------------------------------------------------------------- 第 4 层:每个开关真的起作用、开不开逐位相同
+
+@pytest.fixture
+def switches(monkeypatch):
+    """set(on) 把六个开关设成「on 里的开、其余关」;测试结束自动换回(monkeypatch)。"""
+    def set_on(on):
+        for name in SWITCHES:
+            monkeypatch.setattr(half, name, name in on)
+    return set_on
+
+
+SWITCH_GPT = dict(vocab=67, context=48, width=64, heads=4, layers=2)   # batch 8 → 384 行(两段);每个 dW 都拆 K
+
+
+def backward_once(on, set_on, launches, seed=0):
+    """SWITCH_GPT 前向、反向一次(half,带缩放),返回 (反向发的 kernel 名, 每个参数的梯度)。"""
+    set_on(on)
+    model = GPT(**SWITCH_GPT, seed=seed)
+    randomize(model, seed=seed + 1)
+    r = np.random.default_rng(seed)
+    idx = r.integers(0, SWITCH_GPT["vocab"], (8, SWITCH_GPT["context"]))
+    labels = Tensor.from_numpy(r.integers(0, SWITCH_GPT["vocab"], 8 * SWITCH_GPT["context"]).astype(np.uint32))
+    loss = cross_entropy(model(idx), labels)
+    launches.clear()
+    loss.backward()
+    return [name for name, _ in launches], [p.grad.numpy() for p in model.parameters()]
+
+
+@pytest.mark.parametrize("switch", SWITCHES)
+def test_each_switch_changes_the_kernels_and_not_the_numbers(switch, half_mode, switches, launches):
+    """每个开关:只开它、和全关比,反向发的 kernel 按这个开关该有的样子变了(开关失灵、什么都没做的话,只比数值看不出来),
+    每个参数的梯度逐位相同;全开、和只关掉它比,梯度也逐位相同。SWITCH_GPT 的每个 dW 都拆 K、行数 384 要两轮求和。
+    (全开时 FAST_COLSUM 在这些形状上已经没有活干:第一轮都并进了 linear_grad、layernorm_param_grads,最后一轮都要乘 1/S。)"""
+    layers, n_params = SWITCH_GPT["layers"], 16 * SWITCH_GPT["layers"] + 6
+    alone, none = backward_once({switch}, switches, launches), backward_once(set(), switches, launches)
+    for a, b in zip(alone[1], none[1]):
+        assert_bitwise(a, b)
+    for a, b in zip(backward_once(set(SWITCHES), switches, launches)[1],
+                    backward_once(set(SWITCHES) - {switch}, switches, launches)[1]):
+        assert_bitwise(a, b)
+    names_on, names_off = alone[0], none[0]
+    if switch == "FUSE_GRAD":      # Linear 反向不再单独 relu_backward、转 half(每层 6 个 Linear,加上 head)
+        assert "relu_backward" not in names_on and names_off.count("relu_backward") == layers
+        assert names_on.count("linear_grad_relu") == layers and names_on.count("linear_grad") == 5 * layers + 1
+        assert names_off.count("float_to_half") - names_on.count("float_to_half") == 6 * layers + 1
+    elif switch == "FOLD_UNSCALE":  # 每个参数只收到一份梯度、每个 dW 都拆 K:一次 scale 都不发
+        assert "scale" not in names_on and names_off.count("scale") == n_params
+    elif switch == "REUSE_HALF":   # 反向不再给参数(6 个 W/层、head 的 W)和词嵌入的 one-hot 现转 half
+        assert names_off.count("float_to_half") - names_on.count("float_to_half") == 6 * layers + 2
+    elif switch == "FUSE_LN_GRAD":
+        assert "layernorm_backward" not in names_on and names_off.count("layernorm_backward") == 2 * layers + 1
+        assert names_on.count("layernorm_param_grads") == 2 * layers + 1
+    elif switch == "FAST_COLSUM":
+        assert "column_sum" not in names_on and "column_sum" in names_off
+    elif switch == "ABSORB_ADD":   # 每层 4 处汇合(两处残差、q/k/v 的输入两次)
+        assert "add" not in names_on and names_off.count("add") == 4 * layers
+        assert names_on.count("layernorm_backward_res") == 2 * layers and names_on.count("matmul_half_nt_res") == 2 * layers
+
+
+def test_all_switches_off_is_the_old_backward(half_mode, switches, launches):
+    """六个开关全关时,反向发的 kernel 和全开时的梯度一样(逐位),而且一个新 kernel 都不发(就是以前的做法)。"""
+    names, grads = backward_once(set(), switches, launches)
+    new = {"column_sum_scale", "linear_grad", "linear_grad_relu", "linear_grad_relu_gz", "layernorm_param_grads",
+           "layernorm_backward_dx", "layernorm_backward_dx_res", "layernorm_backward_res", "matmul_half_nt_res"}
+    assert not new & set(names)
+    for a, b in zip(grads, backward_once(set(SWITCHES), switches, launches)[1]):
+        assert_bitwise(a, b)
+
+
+def test_switches_training_bitwise(half_mode, switches):
+    """MID 上训练 20 步(384 行、每次矩阵乘好几块):六个开关全关、全开、每个单独开,每一步的 loss 和最后的每个参数逐位相同。
+    (开发时另在 S、M 配置上训练 200 步、L 配置 40 步,和改动前的代码逐位比过。)"""
+    switches(set())
+    base = train(20, MID, seed=6)
+    for on in [set(SWITCHES)] + [{s} for s in SWITCHES]:
+        switches(on)
+        other = train(20, MID, seed=6)
+        assert other[0] == base[0], on
+        for a, b in zip(other[1], base[1]):
+            assert_bitwise(a, b)
+
+
+def test_shared_parameter_is_summed_then_unscaled(half_mode, switches, launches):
+    """同一个 Linear 用两次(参数各收到两份梯度):backward() 先把两份相加、再乘 1/S(和以前一样);开不开 FOLD_UNSCALE、
+    ABSORB_ADD 逐位相同。这时 W、b 都不交给闭包缩放,还是单独 scale 两次。"""
+    layer = Linear(16, 16, np.random.default_rng(1))
+    X = rand(48, 16)
+    results = []
+    for on in (set(), set(SWITCHES)):
+        switches(on)
+        x = Tensor.from_numpy(X, requires_grad=True)
+        y = linear(layer, linear(layer, x, relu=True))
+        loss = cross_entropy(y, Tensor.from_numpy(np.arange(48, dtype=np.uint32) % 16))
+        launches.clear()
+        loss.backward()
+        results.append([t.grad.numpy() for t in (x, layer.weight, layer.bias)])
+        # 两种做法都是 3 次 scale:W、b 两份相加后由 backward() 乘;x 只有一份,开 FOLD_UNSCALE 时由闭包单独乘(dx 不是求和)
+        assert [name for name, _ in launches].count("scale") == 3
+    for a, b in zip(*results):
+        assert_bitwise(a, b)
+
+
+def test_leaf_twice_in_one_node(half_mode, switches):
+    """同一个叶子在一个运算的输入里出现两次(W @ W),而且 W 之前已经从别的路收到了梯度(先处理的 add):这个节点不拿
+    pending(否则两项都会把已有的那份加一遍,后一项再把前一项盖掉),也不交给闭包缩放;开不开开关逐位相同。"""
+    from opencuda.layer4_transformer import add
+    W0 = rand(16, 16)
+    grads = []
+    for on in (set(), set(SWITCHES)):
+        switches(on)
+        W = Tensor.from_numpy(W0, requires_grad=True)
+        cross_entropy(add(matmul(W, W), W), Tensor.from_numpy(np.arange(16, dtype=np.uint32))).backward()
+        grads.append(W.grad.numpy())
+    assert_bitwise(grads[0], grads[1])
+
+
+def test_pending_through_matmul_and_layer_norm(half_mode, switches):
+    """pending(已经收到的梯度)交给认提示的闭包时,每一路都要加上:x 喂给两个矩阵乘(第二个处理的那个拿到 x 的 pending),
+    同一个 LayerNorm 用两次(γ、β 第二次拿到 pending)。开不开开关逐位相同。"""
+    from opencuda.layer4_transformer import LayerNorm, add
+    X, W1, W2 = rand(48, 16), rand(16, 16), rand(16, 16)
+    grads = []
+    for on in (set(), set(SWITCHES)):
+        switches(on)
+        x = Tensor.from_numpy(X, requires_grad=True)
+        w1, w2 = Tensor.from_numpy(W1, requires_grad=True), Tensor.from_numpy(W2, requires_grad=True)
+        ln = LayerNorm(16)
+        h = add(matmul(ln(x), w1), matmul(x, w2))
+        cross_entropy(ln(h), Tensor.from_numpy(np.arange(48, dtype=np.uint32) % 16)).backward()
+        grads.append([t.grad.numpy() for t in (x, w1, w2, ln.gamma, ln.beta)])
+    for a, b in zip(*grads):
+        assert_bitwise(a, b)
+
+
+def test_unsplit_weight_grad_still_unscaled(half_mode, switches, launches):
+    """输出超过 48 块、不拆 K 的 dW(大配置的 fc、out 就是这样):FOLD_UNSCALE 开着时由闭包单独乘一次 1/S(一次 scale),
+    和关着时(backward() 乘)逐位相同。"""
+    X, W0 = rand(16, 64), rand(64, 3136) * np.float32(0.1)
+    results = []
+    for on in (set(), set(SWITCHES)):
+        switches(on)
+        x, W = Tensor.from_numpy(X), Tensor.from_numpy(W0, requires_grad=True)
+        loss = cross_entropy(matmul(x, W), Tensor.from_numpy(np.arange(16, dtype=np.uint32)))
+        launches.clear()
+        loss.backward()
+        names = [name for name, _ in launches]
+        assert names.count("scale") == 1 and [g for n, g in launches if n == "matmul_half_tn"][0][2] == 1
+        results.append(W.grad.numpy())
+    assert_bitwise(results[0], results[1])

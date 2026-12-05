@@ -10,8 +10,10 @@ layer4_transformer.linear:"half" 模式下交给这里的 linear(融合的 epilo
 * 矩阵乘的两个输入先转成 half,用 half.metal 里 Metal 4 的 matmul2d 乘,按 float 累加,输出 float32。其余运算
   (LayerNorm、softmax、加法、交叉熵、优化器)照旧全是 float32,参数和 .grad 也都存成 float32。
 * 计算图里算出来的激活(运算的结果,建好以后不再变)的 half 副本只转一次,存在 Tensor._half 上:同一个激活喂给几个
-  Linear(q、k、v),前向和反向也都用这一份;Tensor 被回收时它跟着回收。叶子(参数、输入数据)每次用时现转:优化器会
-  原地改参数,存下来的副本会过时。no_grad() 里不建图,结果和叶子分不开,也每次现转。反向进来的梯度转一次,dA、dB 共用。
+  Linear(q、k、v),前向和反向也都用这一份;Tensor 被回收时它跟着回收。叶子(参数、输入数据)每次前向用时现转,副本
+  不挂在叶子上:优化器会原地改参数,挂在叶子上的副本会过时。这次前向转好的那份由反向闭包捕获,反向直接用它
+  (REUSE_HALF,见下),不再转一次;反向本来就该用前向那一刻的参数。no_grad() 里不建图,结果和叶子分不开,也每次现转。
+  反向进来的梯度转一次,dA、dB 共用。
 * 反向不做显式转置:dA = dC·Bᵀ、dB = Aᵀ·dC 用 matmul2d 的转置标志直接读同一份 half。
 * 只有一组(n = 1)的 dB = Aᵀ·dC(Linear 和词嵌入的权重梯度)K = B·T 很长、输出块很少,K 能被 SPLIT_K(8)整除时
   拆成 8 段并行算再加起来(layer3_half.matmul 的 split)。注意力的 bmm(n > 1)、K 不整除时不拆;输出超过
@@ -25,6 +27,27 @@ layer4_transformer.linear:"half" 模式下交给这里的 linear(融合的 epilo
   (y > 0 当且仅当 relu 的输入 > 0,NaN 也一样被挡住),db 是梯度按列求和,残差那一路原样收到梯度。FUSE_EPILOGUE = False
   回到分开做(测试拿它逐位对比)。
 
+反向少搬字节(2026-12-04 第 4 版,六个开关,默认全开;每个都能单独关掉,关掉就是原来的做法,开不开逐位相同):
+GPT 的中、大配置卡在内存带宽上,少读写一遍激活大小的 buffer 就是提速;小配置两头都满,少一次 launch 也是提速。
+* FUSE_GRAD:Linear 反向的第一遍一个 kernel 做完(layer3_half.linear_grad):读 grad(relu 时连同前向的输出 y),套掩码,
+  写 half 的 g(给 dx、dW 两个矩阵乘),同时写出 db 第一轮的部分和。原来是 relu_backward 写一块 float 的 gz、to_half
+  读它一遍、column_sum 再读它一遍。只有「relu 又带残差」时残差那一路才另写 float 的 gz(GPT 里没有这种层)。
+* FOLD_UNSCALE:梯度缩放的 1/LOSS_SCALE 乘在产出参数梯度的那次求和的最后一轮(db、拆 K 的 dW、LayerNorm 的 dγ、dβ、
+  位置表),不再每个参数单独 launch 一次 scale。只对整张图里只收到一份梯度的参数这样做:收到好几份的(同一个参数用了
+  两次)先相加再乘,和以前一样,由 backward() 判断(layer4_autograd 的 unscale_for 提示)。加完再乘和以前「加完、写出、
+  再 scale」是同一个乘法,逐位相同;不拆 K 的 dW(大配置的 fc、out)仍单独乘一次。
+* REUSE_HALF:见上面「叶子每次前向用时现转」那条。
+* FUSE_LN_GRAD:LayerNorm 反向不再写出 dy·x̂ 再交给 column_sum,dγ、dβ 的第一轮一个 kernel 一遍读 x、dy 现算
+  (layer3_half.layer_norm_backward)。
+* FAST_COLSUM:其余的按列求和用 layer3_half.column_sum(先把 16 行读进寄存器再按原来的顺序加,逐位相同,行少列少时快好几倍)。
+  前两项打开时 GPT 里已经没剩多少给它做(第一轮都并掉了,最后一轮要乘 1/S 本来就用它),单独打开时才看得出来。
+* ABSORB_ADD:残差连接汇合处,一个激活从两条路收到梯度时,原来 backward() 另发一次 add;现在交给后到的那个反向闭包,
+  加法并进它自己的 kernel(layer4_autograd 的 pending 提示):LayerNorm 反向的 dx(layernorm_backward_dx_res),或者
+  Linear 反向的 dx = dC·Wᵀ(q、k、v 共用一个输入,matmul2d 的 epilogue 里加上,matmul_half_nt_res)。
+  加的顺序和 add(已有的, 新的) 一样,逐位相同。
+两个提示(unscale_for、pending)只交给标过 hints 的反向闭包(with_hints;本文件的 bmm、linear,layer4_transformer 的
+LayerNorm、位置嵌入),只在 "half" 模式下给;别的闭包、别的后端照旧。
+
 和 PyTorch 的对照(2026-12-04 对着 PyTorch 2.15 的文档核过):
 * torch.set_float32_matmul_precision("medium") 最像:也是全局开关,输入输出仍是 float32,文档说这时 "float32 matrix
   multiplications use the bfloat16 datatype (8 mantissa bits with 7 bits explicitly stored) for internal computations"。
@@ -33,13 +56,14 @@ layer4_transformer.linear:"half" 模式下交给这里的 linear(融合的 epilo
 * torch.autocast("cuda", dtype=torch.float16) 也把 matmul、bmm、linear 换成 float16 算(文档的
   "CUDA Ops that can autocast to float16" 表),但这些运算输出 float16(文档的例子:"produces float16 output");
   这里输出 float32。它的 cache_enabled 缓存的是权重的转换(文档:"Whether the weight cache inside autocast should be
-  enabled"),这里正好反过来:缓存激活,参数现转。
+  enabled"),这里正好反过来:缓存激活,参数每次前向现转(那一份只留给同一次的反向用)。
 
 梯度下溢和缩放:平均 loss 的梯度带 1/(B·T),half 的最小正规数是 6.1e-5。2026-12-04 实测(小 GPT,batch 64,上下文 64 / 128 / 256、
 宽 128 / 192 / 384,B·T = 4096 / 8192 / 16384,真实语料,初始化时):不缩放的话,反向里送去转 half 的梯度 100% 落在 half 的非规格化区,
 B·T = 16384 时一块梯度里最多 99.8% 的非零元素直接变成 0,参数梯度相对 float32 的误差 ‖Δ‖/‖g‖ 最大 0.92(8192 时 0.43,
 4096 时 0.045)。所以 "half" 模式做静态缩放:backward() 从「loss 的梯度 = LOSS_SCALE」起步,参数拿到 .grad 时乘
-1/LOSS_SCALE 换回来(layer4_autograd 里两处挂钩)。反向里每个运算都对上游梯度是线性的,LOSS_SCALE 又是 2 的幂,所以
+1/LOSS_SCALE 换回来(layer4_autograd 里的挂钩;这一乘多半并进了产出梯度的求和,见上面的 FOLD_UNSCALE)。
+反向里每个运算都对上游梯度是线性的,LOSS_SCALE 又是 2 的幂,所以
 float32 的那些运算算出来的正好是不缩放时的 LOSS_SCALE 倍(不碰到 float32 的上下溢就逐位如此),只有转 half 的几处受益。
 缩不缩放看调用 backward() 时的开关,不看建图时的:在 "half" 下建图、切回别的后端再 backward,就是不缩放的 half 反向。
 缩放后初始化时的误差最大 3.8e-3,和 float32 自己对参数相对扰动 2⁻¹² 的敏感度(4.7e-3)同一量级。训练 300 步之后误差
@@ -59,6 +83,14 @@ LOSS_SCALE = 2.0 ** 14
 SPLIT_K = 8             # 权重梯度 Aᵀ·dC 的 K 拆成几段;1 就不拆。每次调用时读,改了立刻生效
 SPLIT_MAX_BLOCKS = 48   # 输出超过这么多个 64×64 的块就不拆(依据见模块说明)。同上
 FUSE_EPILOGUE = True    # half 模式下 Linear 走融合的 kernel;False 回到矩阵乘、add_bias、relu、add 分开做。同上
+# 下面五个是 half 模式反向的几处合并(见模块说明「反向少搬字节」),每个都能单独关掉,关掉就回到原来的做法,
+# 打开和关掉逐位相同(测试和量速度用)。同样是每次调用时读。
+FUSE_GRAD = True        # Linear 反向的第一遍:relu 掩码、转 half、db 的第一轮一个 kernel 做完(layer3_half.linear_grad)
+FOLD_UNSCALE = True     # 梯度缩放除回去那一乘并进产出参数梯度的求和(只对只收到一份梯度的参数),不再每个参数一次 scale
+REUSE_HALF = True       # 反向直接用前向转好的 half 副本(参数的也是),不再给参数现转一次
+FUSE_LN_GRAD = True     # LayerNorm 反向不写 dy·x̂,dγ、dβ 的第一轮一遍读 x、dy 现算(layer3_half.layer_norm_backward)
+FAST_COLSUM = True      # 反向里其余的按列求和用先读后加的 kernel(layer3_half.column_sum,和 layer3_blas 的逐位相同)
+ABSORB_ADD = True       # 残差汇合处梯度的相加并进 LayerNorm 反向的 dx、Linear 反向的 dx 矩阵乘,不再单独一次 add
 _backend = "naive"
 
 
@@ -86,6 +118,62 @@ def unscale(grad, n):
     return grad if s == 1.0 else lh.scale(grad, n, 1.0 / s)
 
 
+def folds_unscale():
+    """backward() 这一次要不要把除回缩放的那一乘交给反向闭包(见 layer4_autograd.backward 和模块说明)。"""
+    return FOLD_UNSCALE and loss_scale() != 1.0
+
+
+def absorbs_adds():
+    """backward() 这一次要不要把汇合处的梯度相加交给反向闭包(pending 参数,见 layer4_autograd.backward)。"""
+    return ABSORB_ADD and _backend == "half"
+
+
+def half_backward():
+    """现在是不是 "half" 模式。layer4_transformer 的 LayerNorm、位置嵌入在反向时看它:是的话求和交给这里的 column_sum、
+    layer_norm_backward(逐位相同,快一些,能把 1/S 乘进去),不是的话照旧。和缩不缩放一样,看的是 backward() 时的开关。"""
+    return _backend == "half"
+
+
+def _factor(unscale_for, i):
+    """反向闭包的 unscale 参数(每个输入一项,None 或 1/S)取第 i 项;整个参数是 None(没要求)时也是 None。"""
+    return None if unscale_for is None else unscale_for[i]
+
+
+def unscaled(buf, n, factor):
+    """factor 是 None 就原样返回,否则单独乘一次(这一路的乘法并不进别的 kernel 时用)。"""
+    return buf if factor is None or buf is None else lh.scale(buf, n, factor)
+
+
+def plus_pending(pending, i, own, n):
+    """反向闭包的 pending 参数(每个输入一项:它已经收到的梯度,或 None)取第 i 项,加上自己算出的 own 再返回;
+    并不进 kernel 的那几路用它,和 backward() 自己相加时一样是 add(已有的, 新的)。"""
+    if pending is None or pending[i] is None or own is None:
+        return own
+    return blas.add(pending[i], own, n)
+
+
+def column_sum(x, rows, cols, factor=None):
+    """half 模式反向里的按列求和:要乘 factor(除回缩放)或 FAST_COLSUM 开着时用 layer3_half 的版本,否则照旧
+    layer3_blas.column_sum。几种做法逐位相同(factor 为 None 时;给了 factor 就和「求和之后再 scale」逐位相同)。"""
+    if factor is None and not FAST_COLSUM:
+        return blas.column_sum(x, rows, cols)
+    return lh.column_sum(x, rows, cols, 1.0 if factor is None else factor, FAST_COLSUM)
+
+
+def layer_norm_backward(x, gamma, mean, rstd, dy, rows, cols, unscale_for=None, pending=None):
+    """half 模式下 LayerNorm 的反向(layer4_transformer.layer_norm 调):返回 (dx, dγ, dβ),和
+    layer3_transformer.layer_norm_backward 逐位相同。unscale_for、pending 是闭包收到的提示(x、gamma、beta 各一项,见
+    layer4_autograd.backward):gamma、beta 的 1/S 乘在各自求和的最后一轮;x 已经收到的梯度(残差汇合处)在算 dx 的
+    kernel 里加上去。FUSE_LN_GRAD 时不写 dy·x̂(见 layer3_half.layer_norm_backward)。"""
+    sg, sb = _factor(unscale_for, 1), _factor(unscale_for, 2)
+    res = _factor(pending, 0)
+    dx, dgamma, dbeta = lh.layer_norm_backward(x, gamma, mean, rstd, dy, rows, cols, 1.0 if sg is None else sg,
+                                               1.0 if sb is None else sb, fuse=FUSE_LN_GRAD, fast=FAST_COLSUM,
+                                               residual=res)
+    return (unscaled(dx, rows * cols, _factor(unscale_for, 0)), plus_pending(pending, 1, dgamma, cols),
+            plus_pending(pending, 2, dbeta, cols))
+
+
 def _half(t):
     """t 的 half 副本。计算图里算出来的 Tensor(有 _parents)第一次用到时转,连同转的是哪块 buffer 存在 t._half 上
     (t.buf 被整块换掉就重转);叶子和 no_grad() 里的结果每次现转、不存,它们的 buffer 可能被原地改。"""
@@ -102,28 +190,44 @@ def fuses_linear():
     return _backend == "half" and FUSE_EPILOGUE
 
 
-def _transposed_times(x, y, n, M, N, K):
+def _transposed_times(x, y, n, M, N, K, factor=None):
     """n 组 xᵀ·y:x 每组存成 K×M,y 存成 K×N,结果 M×N。n = 1、K 能被 SPLIT_K 整除、结果不超过 SPLIT_MAX_BLOCKS 个
-    64×64 的块时拆 K(见模块说明)。"""
+    64×64 的块时拆 K(见模块说明)。factor 不是 None 时结果再乘 factor(除回缩放):拆了就乘在相加那一步,不拆就单独乘一次。"""
     small = -(-M // 64) * -(-N // 64) <= SPLIT_MAX_BLOCKS
     split = SPLIT_K if n == 1 and SPLIT_K > 1 and K % SPLIT_K == 0 and small else 1
-    return lh.matmul(x, y, n, M, N, K, trans_a=True, split=split)
+    if split == 1:
+        return unscaled(lh.matmul(x, y, n, M, N, K, trans_a=True), M * N * n, factor)
+    return lh.matmul(x, y, n, M, N, K, trans_a=True, split=split, scale=1.0 if factor is None else factor,
+                     fast=FAST_COLSUM)
+
+
+def with_hints(backward):
+    """标记这个反向闭包认 backward() 给的两个提示(见 layer4_autograd.backward),backward(grad, unscale_for, pending):
+    unscale_for[i] 不是 None 时,返回的第 i 个梯度必须已经乘过它;pending[i] 不是 None 时,返回的第 i 个梯度必须是
+    pending[i] 加上自己算出的那份(add(pending[i], 自己的) 的顺序),或者 None(这一路没有梯度)。两个参数都可以整个是 None。"""
+    backward.hints = True
+    return backward
 
 
 def bmm(a, b, n, M, N, K, transpose_b=False):
     """n 组 C = A·op(B):A 是 (n, M, K),B 是 (n, K, N),transpose_b 时 B 是 (n, N, K)、取它的转置。返回
     (结果 C 的 float32 buffer, 反向闭包),由 layer4_transformer.bmm 包成 Tensor;n = 1 就是 layer4_autograd.matmul。
-    反向:C = A·B 时 dA = dC·Bᵀ、dB = Aᵀ·dC;C = A·Bᵀ 时 dA = dC·B、dB = dCᵀ·A。闭包只捕获输入 a、b,不捕获结果。"""
-    def backward(grad):
+    反向:C = A·B 时 dA = dC·Bᵀ、dB = Aᵀ·dC;C = A·Bᵀ 时 dA = dC·B、dB = dCᵀ·A。闭包只捕获输入 a、b 和前向用的两份 half
+    副本(REUSE_HALF 时反向直接用它们,参数、one-hot 这些叶子也不再现转),不捕获结果。"""
+    a16, b16 = _half(a), _half(b)
+
+    def backward(grad, unscale_for=None, pending=None):
         g = lh.to_half(grad, n * M * N)   # 只转一次,dA、dB 共用
+        reuse = REUSE_HALF                # 关掉时照旧在这里取 half 副本(叶子现转),要用到才取
+        fa, fb = _factor(unscale_for, 0), _factor(unscale_for, 1)
         if transpose_b:
-            da = lh.matmul(g, _half(b), n, M, K, N) if a.requires_grad else None
-            db = _transposed_times(g, _half(a), n, N, K, M) if b.requires_grad else None
+            da = lh.matmul(g, b16 if reuse else _half(b), n, M, K, N) if a.requires_grad else None
+            db = _transposed_times(g, a16 if reuse else _half(a), n, N, K, M, fb) if b.requires_grad else None
         else:
-            da = lh.matmul(g, _half(b), n, M, K, N, trans_b=True) if a.requires_grad else None
-            db = _transposed_times(_half(a), g, n, K, N, M) if b.requires_grad else None
-        return da, db
-    return lh.matmul(_half(a), _half(b), n, M, N, K, trans_b=transpose_b), backward
+            da = lh.matmul(g, b16 if reuse else _half(b), n, M, K, N, trans_b=True) if a.requires_grad else None
+            db = _transposed_times(a16 if reuse else _half(a), g, n, K, N, M, fb) if b.requires_grad else None
+        return plus_pending(pending, 0, unscaled(da, n * M * K, fa), n * M * K), plus_pending(pending, 1, db, n * K * N)
+    return lh.matmul(a16, b16, n, M, N, K, trans_b=transpose_b), with_hints(backward)
 
 
 def linear(x, W, b, M, N, K, relu=False, residual=None, half_out=False):
@@ -133,20 +237,40 @@ def linear(x, W, b, M, N, K, relu=False, residual=None, half_out=False):
     反向闭包收到 grad,按 (residual,) x、W、b 的顺序返回梯度:
       gz = relu 时 grad·[y > 0](y 是前向的输出,闭包捕获的是它的 buffer,不是结果 Tensor,所以不成环),否则就是 grad;
       residual 的梯度 = gz;db = gz 按列求和;gz 转一次 half,dx = gz·Wᵀ,dW = xᵀ·gz(K 长时拆 K)。
-    和分开做(matmul、add_bias、relu、add 各自的反向)算的是同样的数,逐位相同。"""
-    out, out16 = lh.linear(_half(x), _half(W), M, N, K, bias=b.buf, residual=None if residual is None else residual.buf,
+      FUSE_GRAD 时前三样(掩码、转 half、db 的第一轮)一个 kernel 一遍做完(layer3_half.linear_grad);dx、dW 用前向转好的
+      x、W 的 half 副本(REUSE_HALF,闭包捕获它们)。unscale_for 给了的话,W、b(以及是叶子的 x、residual)的梯度乘上
+      各自那一项再返回:db、拆 K 的 dW 乘在求和的最后一轮,其余单独乘一次。pending 给了的话(残差汇合处:x 已经从别的
+      Linear 收到了梯度,比如 q、k、v 共用一个输入),dx 在矩阵乘的 epilogue 里加上 x 已有的那份(matmul_half_nt_res)。
+    和分开做(matmul、add_bias、relu、add 各自的反向)算的是同样的数,逐位相同;几个开关开不开也逐位相同。"""
+    x16, w16 = _half(x), _half(W)
+    out, out16 = lh.linear(x16, w16, M, N, K, bias=b.buf, residual=None if residual is None else residual.buf,
                            relu=relu, half_out=half_out)
+    first = 0 if residual is None else 1   # x 在 parents 里的位置:(residual,) x、W、b
 
-    def backward(grad):
-        gz = blas.relu_backward(grad, out, M * N) if relu else grad
-        g = lh.to_half(gz, M * N)   # 只转一次,dx、dW 共用
-        dx = lh.matmul(g, _half(W), 1, M, K, N, trans_b=True) if x.requires_grad else None
-        dW = _transposed_times(_half(x), g, 1, K, N, M) if W.requires_grad else None
-        db = blas.column_sum(gz, M, N) if b.requires_grad else None
+    def backward(grad, unscale_for=None, pending=None):
+        fx, fw, fb = (_factor(unscale_for, first + i) for i in range(3))
+        px = _factor(pending, first)       # x 已经收到的梯度
+        need_res = residual is not None and residual.requires_grad
+        fused = FUSE_GRAD and b.requires_grad
+        if fused:
+            g, gz, db = lh.linear_grad(grad, M, N, y=out if relu else None, write_gz=relu and need_res,
+                                       scale=1.0 if fb is None else fb, fast=FAST_COLSUM)
+            gz = gz if relu else grad   # 不带 relu 时残差那一路的梯度就是 grad 本身
+        else:
+            gz = blas.relu_backward(grad, out, M * N) if relu else grad
+            g = lh.to_half(gz, M * N)   # 只转一次,dx、dW 共用
+        reuse = REUSE_HALF   # 关掉时照旧在这里取 half 副本(参数现转),要用到才取
+        dx = None
+        if x.requires_grad:   # px 不是 None 时 x 不是缩放的叶子(那种只有一条边),两样不会同时出现
+            dx = unscaled(lh.matmul(g, w16 if reuse else _half(W), 1, M, K, N, trans_b=True, residual=px), M * K, fx)
+        dW = _transposed_times(x16 if reuse else _half(x), g, 1, K, N, M, fw) if W.requires_grad else None
+        if not fused:
+            db = column_sum(gz, M, N, fb) if b.requires_grad else None
+        grads = (dx, plus_pending(pending, first + 1, dW, K * N), plus_pending(pending, first + 2, db, N))
         if residual is None:
-            return dx, dW, db
-        return (gz if residual.requires_grad else None), dx, dW, db
-    return out, out16, backward
+            return grads
+        return (plus_pending(pending, 0, unscaled(gz if need_res else None, M * N, _factor(unscale_for, 0)), M * N),) + grads
+    return out, out16, with_hints(backward)
 
 
 def matmul(a, b, M, N, K):

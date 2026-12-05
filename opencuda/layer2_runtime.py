@@ -23,7 +23,14 @@ CUDA 主机端的四件事 —— cudaMalloc 申请显存、cudaMemcpy 搬数据
       不分开 654(mpp 160);分开 846(mpp 230)。
   CartPole 分开反而慢,是最后一个大矩阵乘被排到了另一个大矩阵乘跑完之后才开始。这两个 command buffer 不共用任何
   buffer,主机也早就都提交了,所以是 Metal 自己的调度;为什么小 kernel 的分组方式会影响到它,没有查明
-  (每次 launch 一个 command buffer 时同样的顺序就不会)。所以默认取不分开,examples/tiny_gpt.py 自己打开。
+  (每次 launch 一个 command buffer 时同样的顺序就不会)。所以默认取不分开。
+  examples/tiny_gpt.py 原先自己打开,2026-12-04 反向做了几处合并(layer4_half 的「反向少搬字节」)之后去掉了:同样三个配置
+  不分开 271.1 / 91.0 / 11.97,分开 270.2 / 91.1 / 11.67。kernel 的组成一变,哪种快就可能跟着变。
+  同一天查到的几件事(小 GPT 的大配置,一步 472 个 command buffer):内核在 GPU 开始跑之前约 3 ms 就把 command buffer
+  交下去了(kernelStartTime),先后是 GPU 那一侧排的;同时在跑的最多 2 个(3 个的时间不到 1%);约四分之三的 command buffer
+  正好在「更早提交、和它共用某块 buffer、且至少一方把它声明成可写」的那些全部结束时开始,其中约四成共用的是 malloc 从缓存里
+  拿到的旧 buffer(上一个用户还在排队,两者其实不相干);剩下四分之一开始得比这更晚,原因没有查明。缓存改成先进先出
+  (拿最早还回来的那块)试过,三个配置的变化都在 2% 以内,没有采用。
   为什么攒:每次 launch 新建 command buffer 和 encoder、commit 一次,主机要多花约 13.5 µs(2026-12-04,M5 Max),
   小 GPT 训练一步四百多次 launch,GPU 有一半时间在等主机。代价:攒着的 launch 在 flush 之前 GPU 看不到;
   Launch 的计时量的是它所在的整个 command buffer;GPU 上出错时只能报出那一批有哪些 kernel。
@@ -511,7 +518,8 @@ def flush():
 def set_isolate_large(flag):
     """绑的 buffer 合计不少于 FLUSH_BYTES 的 launch 要不要单独占一个 command buffer,返回之前的值。改之前先 flush()。
     False(默认):它录进开着的 command buffer,连同之前攒着的一起立刻提交。True:先把攒着的提交,它自己再单独提交。
-    哪个快看负载,实测数字见模块说明的「攒着再交」:小 GPT 的中、大配置 True 快 4% 左右,CartPole 的反向 True 慢 30% 到 45%。
+    哪个快看负载,也看 kernel 的组成,实测数字见模块说明的「攒着再交」:CartPole 的反向 True 慢 30% 到 45%;小 GPT 的中、大配置
+    起初 True 快 4% 左右,反向做了几处合并之后 True 不再快(大配置反而慢 2.5%)。
     CUDA 运行时没有对应的调用。
     """
     global ISOLATE_LARGE

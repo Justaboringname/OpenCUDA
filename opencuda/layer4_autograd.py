@@ -97,35 +97,60 @@ class Tensor:
         """
         if self.size != 1 or not self.requires_grad:
             raise RuntimeError("backward() 要从一个需要梯度的标量开始(一般是 loss)")
+        # 混合精度时,认得两个提示的反向闭包(layer4_half 标过 hints 的)会多收两个参数(见 layer4_half 的「反向少搬字节」):
+        # unscale_for:梯度带着缩放 S,参数拿到 .grad 前要乘 1/S。只收到一份梯度的参数,这一乘交给产出它的闭包,
+        #   并进那里最后一次求和;收到好几份的先相加再乘,和以前一样。
+        # pending:输入已经从别的路收到的梯度(残差连接的汇合处)。闭包把自己那一份加上去再返回(加法并进它自己的 kernel),
+        #   这里就不再单独 add。
+        fold, absorb = half.folds_unscale(), half.absorbs_adds()
+        inverse = 1.0 / half.loss_scale()
+        repeated = set() if fold else None   # 被不止一条边用到的节点的 id
+        prescaled = set()                    # 梯度已经由闭包乘过 1/S 的叶子
         # 1. 拓扑排序。倒过来走时,轮到一个节点,用到它的节点都已经处理过,它的梯度已经收齐了。
-        order = _topological_order(self)
+        order = _topological_order(self, repeated)
         # 2. 倒着走。grads 只活在这一次 backward 里,键是节点的 id,值是 DeviceBuffer。
         grads = {id(self): blas.full(1, half.loss_scale())}   # d loss / d loss = 1;混合精度时先乘缩放,见 layer4_half
         for node in reversed(order):
             grad = grads.pop(id(node), None)
             if node._backward is None:           # 叶子:参数拿到 .grad,输入数据什么都不用做
                 if grad is not None and node.requires_grad:
-                    node.grad = Tensor(half.unscale(grad, node.size), node.shape)
+                    unscaled = grad if id(node) in prescaled else half.unscale(grad, node.size)
+                    node.grad = Tensor(unscaled, node.shape)
                 continue
             backward_fn, parents = node._backward, node._parents
             node._parents, node._backward = (), _graph_freed   # 拆图,见模块 docstring
             if grad is None:
                 continue
-            for parent, parent_grad in zip(parents, backward_fn(grad)):
+            pending = None
+            if (fold or absorb) and getattr(backward_fn, "hints", False):
+                unscale_for = None
+                if fold:   # 要梯度的叶子、整张图里只有这一条边用到它:让闭包把 1/S 乘进去(第 i 项不是 None 就必须乘)
+                    unscale_for = tuple(inverse if p._backward is None and p.requires_grad and id(p) not in repeated
+                                        else None for p in parents)
+                    prescaled.update(id(p) for p, f in zip(parents, unscale_for) if f is not None)
+                if absorb and len({id(p) for p in parents}) == len(parents):   # 同一个输入出现两次时不交给闭包
+                    pending = tuple(grads.get(id(p)) for p in parents)
+                parent_grads = backward_fn(grad, unscale_for, pending)
+            else:
+                parent_grads = backward_fn(grad)
+            for i, (parent, parent_grad) in enumerate(zip(parents, parent_grads)):
                 if parent_grad is None:
                     continue
-                if id(parent) in grads:   # 同一个 Tensor 被用了不止一次:各条路传回的梯度相加
+                if id(parent) in grads and (pending is None or pending[i] is None):
+                    # 同一个 Tensor 被用了不止一次:各条路传回的梯度相加(交给闭包的那些,闭包已经加过了)
                     parent_grad = blas.add(grads[id(parent)], parent_grad, parent.size)
                 grads[id(parent)] = parent_grad
 
 
-def _topological_order(root):
+def _topological_order(root, repeated=None):
     """深度优先:先排完一个节点的所有输入,再把它自己排进 order。
 
     不写成递归:递归每深一层占一个 Python 栈帧,几百层的网络就撞上递归上限(默认 1000)。
     这里用显式的栈,每项是(节点, 它的输入里还没看到的那部分);输入都排完了,节点才出栈进 order。
     写成模块级函数而不是 backward() 里的嵌套函数:递归的嵌套函数通过闭包单元引用它自己,
     是一个引用环,会把 order 连同整张图留到循环 GC 才回收。tests 里关掉 GC 的那个测试抓到过。
+    给了 repeated(一个 set)的话,顺手把被不止一条边用到的节点的 id 放进去:每条边(节点 → 它的一个输入)正好看一次,
+    看到时那个输入已经见过,就是第二次以上被用到(同一个节点的输入里出现两次也算两次)。
     """
     order, seen, stack = [], {id(root)}, [(root, iter(root._parents))]
     while stack:
@@ -135,6 +160,8 @@ def _topological_order(root):
                 seen.add(id(parent))
                 stack.append((parent, iter(parent._parents)))
                 break
+            if repeated is not None:
+                repeated.add(id(parent))
         else:                    # 输入全排好了,轮到它自己
             stack.pop()
             order.append(node)

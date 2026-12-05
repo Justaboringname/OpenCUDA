@@ -35,7 +35,6 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)   # 让脚本找到 opencuda 包
 from opencuda.layer4_autograd import Tensor, cross_entropy, no_grad   # import torch, torch.nn.functional as F
-from opencuda.layer2_runtime import set_isolate_large   # 运行时怎么提交大 kernel 的开关,PyTorch 没有对应物
 from opencuda.layer4_half import CHOICES, set_matmul   # 矩阵乘的后端;"half" 是混合精度,PyTorch 的对照见那个文件
 from opencuda.layer4_transformer import GPT, AdamW, load_gpt, save_gpt   # 模型、torch.optim.AdamW、存取权重
 
@@ -213,7 +212,6 @@ def train_gpt():
 
 args = parser.parse_args()
 set_matmul(args.matmul)
-set_isolate_large(True)   # 大 kernel 单独占一个 command buffer:这个模型的中、大配置训练快 4% 左右(依据见 layer2_runtime 的模块说明)
 start = time.perf_counter()
 if args.load:   # 不训练:读回上次存下的形状、字符表和权重
     model, chars = load_gpt(args.load)
