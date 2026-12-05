@@ -3,7 +3,8 @@
 开关是 set_matmul(name),默认 "naive"。name 取第 3 层 MATMUL_BACKENDS 里的名字(输入输出都是 float32,和以前一样,只是换个
 kernel;其中 mpp_half 在后端里面每次把输入现转成 half),或者 "half"。它管第 4 层所有的矩阵乘:layer4_autograd.matmul(Linear、词嵌入的 one-hot 乘表)和
 layer4_transformer.bmm(注意力)。那两个函数开头看一眼当前后端:是 "half" 就把前向和反向都交给这里的同名函数,
-否则走原来的 float32 路径(bmm 的 float32 路径只有它自己那个朴素 kernel,不看后端名)。
+否则走原来的 float32 路径(bmm 的 float32 路径只有它自己那个朴素 kernel,不看后端名)。GPT 的 Linear 经
+layer4_transformer.linear:"half" 模式下交给这里的 linear(融合的 epilogue,见下),否则照旧是 matmul 加 add_bias。
 
 "half" 做的事:
 * 矩阵乘的两个输入先转成 half,用 half.metal 里 Metal 4 的 matmul2d 乘,按 float 累加,输出 float32。其余运算
@@ -12,6 +13,17 @@ layer4_transformer.bmm(注意力)。那两个函数开头看一眼当前后端:�
   Linear(q、k、v),前向和反向也都用这一份;Tensor 被回收时它跟着回收。叶子(参数、输入数据)每次用时现转:优化器会
   原地改参数,存下来的副本会过时。no_grad() 里不建图,结果和叶子分不开,也每次现转。反向进来的梯度转一次,dA、dB 共用。
 * 反向不做显式转置:dA = dC·Bᵀ、dB = Aᵀ·dC 用 matmul2d 的转置标志直接读同一份 half。
+* 只有一组(n = 1)的 dB = Aᵀ·dC(Linear 和词嵌入的权重梯度)K = B·T 很长、输出块很少,K 能被 SPLIT_K(8)整除时
+  拆成 8 段并行算再加起来(layer3_half.matmul 的 split)。注意力的 bmm(n > 1)、K 不整除时不拆;输出超过
+  SPLIT_MAX_BLOCKS(48)个 64×64 的块时也不拆:块多了不拆也喂得饱 GPU,拆了只是多读写一遍部分和。2026-12-04 在
+  M5 Max 上连发 40 次量「拆 8 段的时间 ÷ 不拆的时间」:K = 16384 时 4 块 0.18、36 块 0.57、64 块 0.75、96 到 144 块
+  0.96 到 1.09;K = 8192 时 36 块 0.59、64 块 0.97、96 到 144 块 1.04 到 1.15;K = 4096 时 36 块 0.63、64 块 1.07、
+  96 到 144 块 1.10 到 1.22。求和顺序变了,数值在末位上和不拆时不同。SPLIT_K = 1 就不拆(测试和量速度用)。
+* Linear 的 epilogue(linear,由 layer4_transformer.linear 和 GPT 用):矩阵乘、加 bias、可选的残差、可选的 relu 合成一次
+  launch(half.metal 的 linear_half*),输出要喂给下一个矩阵乘时(MLP 的 fc)同一个 kernel 顺手写出 half 副本,挂在结果的
+  _half 上(结果在计算图里时才写,规矩同上:no_grad() 里的结果不挂)。数值和分开做逐位相同。反向:relu 的掩码改用输出
+  (y > 0 当且仅当 relu 的输入 > 0,NaN 也一样被挡住),db 是梯度按列求和,残差那一路原样收到梯度。FUSE_EPILOGUE = False
+  回到分开做(测试拿它逐位对比)。
 
 和 PyTorch 的对照(2026-12-04 对着 PyTorch 2.15 的文档核过):
 * torch.set_float32_matmul_precision("medium") 最像:也是全局开关,输入输出仍是 float32,文档说这时 "float32 matrix
@@ -44,6 +56,9 @@ from . import layer3_half as lh
 
 CHOICES = (*blas.MATMUL_BACKENDS, "half")
 LOSS_SCALE = 2.0 ** 14
+SPLIT_K = 8             # 权重梯度 Aᵀ·dC 的 K 拆成几段;1 就不拆。每次调用时读,改了立刻生效
+SPLIT_MAX_BLOCKS = 48   # 输出超过这么多个 64×64 的块就不拆(依据见模块说明)。同上
+FUSE_EPILOGUE = True    # half 模式下 Linear 走融合的 kernel;False 回到矩阵乘、add_bias、relu、add 分开做。同上
 _backend = "naive"
 
 
@@ -82,6 +97,19 @@ def _half(t):
     return converted
 
 
+def fuses_linear():
+    """Linear 现在要不要走融合的 kernel:"half" 模式、而且 FUSE_EPILOGUE 开着。"""
+    return _backend == "half" and FUSE_EPILOGUE
+
+
+def _transposed_times(x, y, n, M, N, K):
+    """n 组 xᵀ·y:x 每组存成 K×M,y 存成 K×N,结果 M×N。n = 1、K 能被 SPLIT_K 整除、结果不超过 SPLIT_MAX_BLOCKS 个
+    64×64 的块时拆 K(见模块说明)。"""
+    small = -(-M // 64) * -(-N // 64) <= SPLIT_MAX_BLOCKS
+    split = SPLIT_K if n == 1 and SPLIT_K > 1 and K % SPLIT_K == 0 and small else 1
+    return lh.matmul(x, y, n, M, N, K, trans_a=True, split=split)
+
+
 def bmm(a, b, n, M, N, K, transpose_b=False):
     """n 组 C = A·op(B):A 是 (n, M, K),B 是 (n, K, N),transpose_b 时 B 是 (n, N, K)、取它的转置。返回
     (结果 C 的 float32 buffer, 反向闭包),由 layer4_transformer.bmm 包成 Tensor;n = 1 就是 layer4_autograd.matmul。
@@ -90,12 +118,35 @@ def bmm(a, b, n, M, N, K, transpose_b=False):
         g = lh.to_half(grad, n * M * N)   # 只转一次,dA、dB 共用
         if transpose_b:
             da = lh.matmul(g, _half(b), n, M, K, N) if a.requires_grad else None
-            db = lh.matmul(g, _half(a), n, N, K, M, trans_a=True) if b.requires_grad else None
+            db = _transposed_times(g, _half(a), n, N, K, M) if b.requires_grad else None
         else:
             da = lh.matmul(g, _half(b), n, M, K, N, trans_b=True) if a.requires_grad else None
-            db = lh.matmul(_half(a), g, n, K, N, M, trans_a=True) if b.requires_grad else None
+            db = _transposed_times(_half(a), g, n, K, N, M) if b.requires_grad else None
         return da, db
     return lh.matmul(_half(a), _half(b), n, M, N, K, trans_b=transpose_b), backward
+
+
+def linear(x, W, b, M, N, K, relu=False, residual=None, half_out=False):
+    """融合的 Linear:relu(x·W + b + residual),x 是 [M×K]、W 是 [K×N]、b 是 [N]、residual 是 [M×N] 或 None,都是 Tensor。
+    一次 launch(layer3_half.linear)。返回 (结果的 float32 buffer, 它的 half 副本或 None, 反向闭包),由
+    layer4_transformer.linear 包成 Tensor;half_out 由调用方定(结果会进计算图、又要喂给下一个矩阵乘时才要)。
+    反向闭包收到 grad,按 (residual,) x、W、b 的顺序返回梯度:
+      gz = relu 时 grad·[y > 0](y 是前向的输出,闭包捕获的是它的 buffer,不是结果 Tensor,所以不成环),否则就是 grad;
+      residual 的梯度 = gz;db = gz 按列求和;gz 转一次 half,dx = gz·Wᵀ,dW = xᵀ·gz(K 长时拆 K)。
+    和分开做(matmul、add_bias、relu、add 各自的反向)算的是同样的数,逐位相同。"""
+    out, out16 = lh.linear(_half(x), _half(W), M, N, K, bias=b.buf, residual=None if residual is None else residual.buf,
+                           relu=relu, half_out=half_out)
+
+    def backward(grad):
+        gz = blas.relu_backward(grad, out, M * N) if relu else grad
+        g = lh.to_half(gz, M * N)   # 只转一次,dx、dW 共用
+        dx = lh.matmul(g, _half(W), 1, M, K, N, trans_b=True) if x.requires_grad else None
+        dW = _transposed_times(_half(x), g, 1, K, N, M) if W.requires_grad else None
+        db = blas.column_sum(gz, M, N) if b.requires_grad else None
+        if residual is None:
+            return dx, dW, db
+        return (gz if residual.requires_grad else None), dx, dW, db
+    return out, out16, backward
 
 
 def matmul(a, b, M, N, K):

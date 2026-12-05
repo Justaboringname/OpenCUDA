@@ -31,7 +31,7 @@ Apple Silicon 上的开源版 CUDA：在 Apple GPU（Metal）上把 CUDA 技术�
 
 GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/attention.metal`、`layernorm.metal`、`adamw.metal`；第 3 层 `opencuda/layer3_transformer.py`；第 4 层 `opencuda/layer4_transformer.py`；示例 `examples/tiny_gpt.py`；测试 `tests/test_transformer.py`。核心四层的文件没有因为它改动。
 
-混合精度（2026-12-04 加，让训练用上 Metal 4 的 half 矩阵乘）也单独放：第 1 层 `opencuda/layer1_kernels/half.metal`；第 3 层 `opencuda/layer3_half.py`；第 4 层 `opencuda/layer4_half.py`；测试 `tests/test_half.py`。核心文件里只有几行挂钩（`layer4_autograd.py` 的 `matmul`、`backward`、`Tensor._half`，`layer4_transformer.py` 的 `bmm`）。
+混合精度（2026-12-04 加，让训练用上 Metal 4 的 half 矩阵乘）也单独放：第 1 层 `opencuda/layer1_kernels/half.metal`；第 3 层 `opencuda/layer3_half.py`；第 4 层 `opencuda/layer4_half.py`；测试 `tests/test_half.py`。核心文件里只有几行挂钩（`layer4_autograd.py` 的 `matmul`、`backward`、`Tensor._half`、`_records`，`layer4_transformer.py` 的 `bmm` 和 `linear`；`Block`、GPT 的 head 都经 `linear` 调 Linear）。
 
 ## 硬规矩
 
@@ -130,7 +130,10 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 
   最小的配置受发射次数限制（half 每步约 440 次发射，mpp 约 330 次），half 不如 mpp 快；越大 half 越占优。最大那个配置和 nanoGPT 的 shakespeare-char（1,065 万参数，A100 上每秒 28 步以上）差不多大：差距从约 35 倍缩到约 3 倍。
 - 单条序列的生成受发射次数限制，half 反而慢（2000 个字符 6.7 秒，naive 4.5 秒，mpp 4.4 秒），所以 `tiny_gpt.py` 的 `generate()` 固定用 `naive`，不看 `--matmul`；读回权重生成的文字仍和训练完直接生成的逐字节相同。
-- 还能接着做、没做的：unscale 的 `scale` 每个参数一次发射（最小配置约 54 次）；half 模式下 `column_sum` 在最小配置仍占 GPU 时间约三成；反向复用前向那份 W 的 half 副本（约省 3%，但参数会被原地改，容易过时）。试过又撤回的：把 Aᵀ·dC 的长 K 拆成一批再用 `column_sum` 相加（矩阵乘本身 32 ms → 18 ms，多出来的求和把收益吃掉了）。
+- 拆 K（2026-12-04）：只有一组（n = 1）的 dW = Aᵀ·dC，K 能被 `SPLIT_K`（8）整除、输出不超过 `SPLIT_MAX_BLOCKS`（48）个 64×64 的块时，拆成 8 段当一批算，再用 `column_sum`（rows = 8）加起来；注意力的 bmm 不拆。求和顺序变了，和不拆的不逐位相同（仍在 γ_K 界里）。上限的依据是连发 40 次量「拆 ÷ 不拆」的时间：K = 16384 时 4 块 0.18、36 块 0.57、64 块 0.75、96 到 144 块 0.96 到 1.09；K = 4096 时 36 块 0.63、64 块 1.07、96 块以上 1.10 到 1.22。L 配置端到端上拆不拆基本持平（它的 dW 本来就和别的 command buffer 重叠着跑），收益在 S、M（M 只开融合 63.7、再加拆 K 73.6 步/秒）。
+- Linear 的 epilogue（2026-12-04）：half 模式下 GPT 的每个 Linear 一次 launch（`half.metal` 的 `linear_half[_bias][_res][_relu][_h16]`，16 个 kernel）：`matmul2d` 的结果留在 `cooperative_tensor` 里，在寄存器里加 bias、加残差、过 relu 再写出，fc 顺手写出 half 副本（挂在结果的 `_half` 上）。和分开做**逐位相同**（`layer4_half.FUSE_EPILOGUE = False` 回到分开做，测试拿它对比）。要守的几条：relu 在残差之后（这样 y > 0 当且仅当 relu 的输入 > 0，反向才能拿输出当掩码，NaN 也一致）；`no_grad()` 里不写、不挂 half 副本；融合节点的 parents 顺序是 (residual, x, W, b)，和原来 `add(x, f(x))` 的遍历顺序一致，梯度累加顺序才不变；`cooperative_tensor` 的坑（`get_mask` 实际叫 `is_valid_element`，`get_multidimensional_index(i)` 的 [0] 是列、[1] 是行，`#pragma unroll full` 编不过）写在 kernel 注释里；run() 之前的清零去掉结果也不变（run 是覆盖写），仍保留。词嵌入（one-hot 乘表再加位置表）和 `layer4_nn.Linear`（MNIST、强化学习不用 half）没融合。
+- 跑 shader 校验要 `MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1`，pytest 还要加 `--capture=sys`，不然校验层的 stderr 被吞掉，违例显示成 0 条（2026-12-04 去掉 epilogue 的越界守卫，加了才看到 4,679 条 Invalid load）。
+- 还能接着做、没做的：unscale 的 `scale` 每个参数一次发射（最小配置约 54 次）；half 模式下 `column_sum` 在最小配置仍占 GPU 时间约三成；反向复用前向那份 W 的 half 副本（约省 3%，但参数会被原地改，容易过时）。把 Aᵀ·dC 的长 K 拆成一批再用 `column_sum` 相加，早先试过又撤回（矩阵乘本身 32 ms → 18 ms，多出来的求和把收益吃掉了），原因是段数取大了；2026-12-04 按 8 段重做，已采用（见下面「拆 K」那条）。
 
 ## CUDA 方言垫片的已知约束（改设计前先看）
 
@@ -192,6 +195,7 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 | 起点 `b9b59be` | 82.1 | 50.3 到 51.7 | 9.19 | 45.3 秒 | 917 | |
 | 1 | 168.3 | 55.4 | 9.43 | 42.2 秒 | 941 | 第 2 层攒 command buffer（16 次一交，≥ 16 MB 的立刻交）、launch 的参数处理精简、`_reap` 只看表头；GPT 示例标签在前向之前上传并打开 `set_isolate_large` |
 | 2 | 同上 | 同上 | 同上 | 12.4 秒 | 941 | CartPole 示例的矩阵乘默认改成 mpp（输出和 naive 逐行相同） |
+| 3 | 218.0 | 73.6 | 10.68 | 12.3 秒 | 1,115 | half 路径：权重梯度拆 K（8 段，输出 ≤ 48 块才拆）；Linear 的 epilogue（bias、残差、relu 并进矩阵乘，fc 顺手写 half 副本）。同一进程里的改动前是 174.5 / 58.8 / 9.65 |
 
 第 1 版的其他数字：mpp 后端 S 87.2 → 108.4，M、L 不变（28.1、3.65）；生成 2000 个字符 4.8 → 2.6 秒；MNIST 训练 0.8 → 0.5 秒；小 kernel 每次 launch 的主机开销 19.5 → 5.05 µs。攒不攒不改变任何数值：三个示例和 9 个速度配置的输出，改动前、n = 1、n = 16 逐字相同。
 
@@ -206,8 +210,6 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 
 **还没做的**（按预计收益排；「原型」是那个子 agent 在进程内打补丁量的，「估」没有端到端数字）：
 
-1. dW = Aᵀ·dC 拆 K：输出只有 4 到 144 个 threadgroup，GPU 喂不饱；K 切 8 段当一批算再加起来。段数 ≥ 64 时求和比省下的多，这是以前试过又撤回的原因。原型配合攒批 M +16% 到 18%，L +2% 到 3%。
-2. Linear 的 epilogue：`matmul2d` 的结果先落在 `cooperative_tensor`，在寄存器里加 bias、relu、残差再写出（可同时写 half 副本）。原型 S +8%、M +9%、L +10%，端到端 loss 逐位相同。坑：头文件示例里的 `get_mask` 实际叫 `is_valid_element`，`#pragma unroll full` 编不过；`get_multidimensional_index(i)` 的 [0] 是列、[1] 是行；tile ≥ 256 的 `cooperative_tensor` 有静默算错的报告，保持 64×64、4 个 SIMD-group。
 3. 注意力不搬数据：带行距的 `tensor_inline` 直接在 [B·T × H·D] 上按头取子矩阵，省 8 次 permute/块。估 L +5% 到 6%，M +6%。只验了可行性；头文件没写 `matmul2d` 支持行距，要靠测试钉住。
 4. bias 梯度并进 dW：输入的 half 副本多带一列 1。估 L +4%，M 约 +10%。bias 梯度会改由舍入成 half 的梯度算。
 5. half 副本由产出它的 kernel 顺手写：估 L 省 5 到 7 ms。
@@ -218,6 +220,8 @@ GPT 的文件单独放，层次不变：第 1 层 `opencuda/layer1_kernels/atten
 10. CartPole 用 half：原型（half + 拆 K + 攒批）一次更新 144 ms，mpp 是约 200 ms；要先验证两百万行上的梯度下溢。
 
 **试过、判断不值得做的：** 换 tile 形状或 SIMD-group 数（只有 K = 1536 的形状快 20% 到 25%，折合 L 1.4%）；column_sum 一次发射（大形状慢 2.5 到 2.9 倍）；并发 encoder 加 barrier（不比串行快）；按在途个数自适应提交；一次攒 64 或 256 次；改分配器（预热后新分配为 0）；词嵌入改查表；AdamW 合成一次发射；untracked 资源。
+
+第 3 版之后每步绑定字节 S 1.13、M 5.00、L 29.2 GB（起点 1.31 / 5.74 / 34.07），launch 次数 426 / 554 / 798。真实语料（half）：默认配置 3000 步 13.8 秒、验证 loss 1.2193（起点 37.7 秒、1.2206）；128 / 192 / 6 / 4 的 6000 步 81.7 秒、1.1285（起点 113.3 秒、1.1292）。
 
 **README 的速度数字**迭代期间不逐版更新（机制描述每版跟着改）：整轮做完统一重跑真实语料的 3000 / 6000 步、CartPole、MNIST、bench，再改两份 README。
 

@@ -148,9 +148,14 @@ def _floats(*tensors):
             raise TypeError(f"这个运算只收 float32 的 Tensor,收到 {t.dtype}(uint32 只能当 cross_entropy 的 labels)")
 
 
+def _records(parents):
+    """以 parents 为输入的运算会不会记进计算图:有输入需要梯度、又不在 no_grad() 里。"""
+    return _grad_enabled and any(p.requires_grad for p in parents)
+
+
 def _result(buf, shape, parents, backward_fn):
     """包装一个运算的结果。有输入需要梯度、又不在 no_grad() 里,才记进计算图。"""
-    if _grad_enabled and any(p.requires_grad for p in parents):
+    if _records(parents):
         return Tensor(buf, shape, requires_grad=True, parents=parents, backward_fn=backward_fn)
     return Tensor(buf, shape)
 

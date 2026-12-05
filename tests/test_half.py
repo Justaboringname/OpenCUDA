@@ -3,14 +3,19 @@
 1. 第 1 层:matmul_half_nn / nt / tn / tt 和 scale 两种 kernel 和 numpy(float64)对拍。形状含不整除 64 的边、
    K = 1 到 5000(不是 8、16 的倍数的也有)、M = 1、N = 1、batch > 1(各组起点不对齐的也有);grid 第三维多发一组;
    C 先整块填哨兵值,后面再带哨兵尾巴;连着发、中间不同步。
-2. 第 3 层:接口、grid 覆盖、尺寸检查、正好 128 个线程。
+   Linear 的 epilogue(linear_half*,16 种组合):和 numpy 对拍,也和「不融合的那一串 kernel」逐位比;哨兵、多发的块、
+   连发 100 次、拿缓存里带旧数据的 buffer 当输出。
+2. 第 3 层:接口、grid 覆盖、尺寸检查、正好 128 个线程;拆 K(split)和不拆、和 numpy 比,什么时候报错。
 3. 第 4 层:开关;运算的 vjp 和「在同样的地方舍入成 half」的 numpy 参照比;half 副本的缓存;梯度缩放;
    整个小 GPT 的 loss 和每个参数的梯度和 MLX(float64)比;训练可复现、第 2 层的缓存开不开逐位相同;不漏显存。
+   拆 K 什么时候拆、拆了的梯度和不拆的比;融合的 Linear 和不融合的逐位相同(含 relu 输入是 NaN、±inf 的格子),
+   GPT 训练每一步的 loss 也逐位相同;融合时真的只发了融合的 kernel,no_grad() 里不写 half 副本。
 
 half 输入的矩阵乘误差照 test_matmul_ladder.py 开头的两步推导:输入的舍入让参照也做一遍(numpy 的 astype(np.float16)
 和 GPU 的 float_to_half 逐位相同),剩下的只有 K 项 float 累加,|C - Ah·Bh| ≤ γ_K·(|Ah|·|Bh|),γ_K = K·u/(1 - K·u),u = 2⁻²⁴。
 """
 import gc
+import itertools
 import math
 import sys
 
@@ -21,8 +26,9 @@ from opencuda import layer2_runtime as rt
 from opencuda import layer3_blas as blas
 from opencuda import layer3_half as lh
 from opencuda import layer4_half as half
-from opencuda.layer4_autograd import Tensor, add_bias, cross_entropy, matmul
-from opencuda.layer4_transformer import GPT, AdamW, bmm
+from opencuda.layer4_autograd import Tensor, _topological_order, add_bias, cross_entropy, matmul, no_grad
+from opencuda.layer4_nn import Linear
+from opencuda.layer4_transformer import GPT, AdamW, bmm, linear
 from test_kernels import SENTINEL, assert_tail_untouched, blocks_for, out_with_tail
 from test_transformer import GPT_SMALL, mlx_causal_softmax, mlx_layer_norm, randomize, scaled_error
 
@@ -124,6 +130,127 @@ def test_scale_kernel(n, block):
     assert_tail_untouched(out, n, block)
 
 
+# ---------------------------------------------------------------- Linear 的 epilogue:linear_half*
+
+VARIANTS = list(itertools.product([False, True], repeat=4))   # (bias, res, relu, h16)
+VARIANT_IDS = ["".join(f for f, on in zip(("b", "r", "a", "h"), v) if on) or "none" for v in VARIANTS]
+LINEAR_SHAPES = [(1, 1, 1), (1, 81, 7), (333, 1, 65), (130, 70, 33), (64, 64, 64), (65, 129, 200), (300, 517, 5),
+                 (1000, 200, 129)]   # (M, N, K):M、N 不整除 64、等于 1;N = 81 是 GPT 的字符表
+HALF_SENTINEL = np.float16(1234.0)
+u32 = np.uint32
+
+
+def linear_name(flags):
+    bias, res, relu, h16 = flags
+    return "linear_half" + "_bias" * bias + "_res" * res + "_relu" * relu + "_h16" * h16
+
+
+def linear_inputs(M, N, K, seed=0):
+    r = np.random.default_rng(seed)
+    A = (r.standard_normal((M, K)) * 0.5).astype(np.float16)
+    B = (r.standard_normal((K, N)) * 0.5).astype(np.float16)
+    return A, B, r.standard_normal(N).astype(np.float32), r.standard_normal((M, N)).astype(np.float32)
+
+
+def unfused_chain(flags, a, b, bias, res, M, N, K):
+    """不融合时一步步做:matmul_half_nn → add_bias → 加残差(add,残差在前)→ relu → float_to_half。返回 (C, C16 或 None)。"""
+    has_bias, has_res, relu, h16 = flags
+    c = lh.matmul(a, b, 1, M, N, K)
+    if has_bias:
+        c = blas.add_bias(c, bias, M, N)
+    if has_res:
+        c = blas.add(res, c, M * N)
+    if relu:
+        c = blas.relu(c, M * N)
+    return c, (lh.to_half(c, M * N) if h16 else None)
+
+
+def bits(x):
+    return x.view(np.uint16 if x.dtype == np.float16 else np.uint32)
+
+
+def assert_bitwise(got, want):
+    np.testing.assert_array_equal(bits(got), bits(want))
+
+
+@pytest.mark.parametrize("M,N,K", LINEAR_SHAPES)
+@pytest.mark.parametrize("flags", VARIANTS, ids=VARIANT_IDS)
+def test_linear_half_kernel(flags, M, N, K):
+    """直接 launch。grid 每一维多发一块(多出来的整组什么都不做);C、C16 整块先填哨兵,后面再带尾巴,尾巴留到「多一个行块、
+    多一个列块」那么远。三样检查:
+    * 和 numpy(float64)比:输入先舍入成 half,v = A·B 的误差照文件开头的 γ_K 界,之后加 bias、加残差各舍入一次
+      (相对误差 u = 2⁻²⁴,两步合起来不超过 2.01·u·(|A|·|B| + |bias| + |res|)),relu 不放大误差;
+    * 和「不融合的那一串 kernel」(matmul_half_nn、add_bias、add、relu、float_to_half)逐位相同;
+    * C16 和 C 转成 half(numpy 的 astype 和 GPU 的 float_to_half 逐位相同)逐位相同。"""
+    has_bias, has_res, relu, h16 = flags
+    A, B, bias, R = linear_inputs(M, N, K)
+    a, b, bb, rr = rt.to_device(A), rt.to_device(B), rt.to_device(bias), rt.to_device(R)
+    tail = 64 * N + 128
+    c = out_with_tail(M * N, tail)
+    c16 = rt.to_device(np.full(M * N + tail, HALF_SENTINEL, np.float16))
+    args = [u32(M), u32(N), u32(K), a, b] + [bb] * has_bias + [rr] * has_res + [c] + [c16] * h16
+    rt.load_module("half.metal", rt.LANGUAGE_VERSION_4_0).kernel(linear_name(flags)).launch(
+        (blocks_for(N, 64) + 1, blocks_for(M, 64) + 1), 128, *args)
+    assert_tail_untouched(c, M * N, tail)
+    got = rt.to_host(c, np.float32, (M, N))
+    Ah, Bh = A.astype(np.float64), B.astype(np.float64)
+    want = ref64(Ah, Bh) + (bias if has_bias else 0.0) + (R if has_res else 0.0)
+    if relu:
+        want = np.maximum(want, 0.0)
+    P = ref64(np.abs(Ah), np.abs(Bh))
+    bound = gamma(K) * P + 2.01 * 2.0 ** -24 * (P + np.abs(bias) * has_bias + np.abs(R) * has_res)
+    assert np.all(np.abs(got - want) <= bound)
+    want_c, want_c16 = unfused_chain(flags, a, b, bb, rr, M, N, K)
+    assert_bitwise(got, rt.to_host(want_c, np.float32, (M, N)))
+    got16 = rt.to_host(c16, np.float16, M * N + tail)
+    if h16:
+        assert_bitwise(got16[:M * N], got.reshape(-1).astype(np.float16))
+        assert_bitwise(got16[:M * N], rt.to_host(want_c16, np.float16, M * N))
+        assert np.all(got16[M * N:] == HALF_SENTINEL)
+    else:   # 不写 C16 的 kernel 根本没拿到这块 buffer
+        assert np.all(got16 == HALF_SENTINEL)
+
+
+def test_linear_half_repeated_without_sync():
+    """连发 100 次、各写各的输出、中间不同步(matmul2d 有偶发静默算错的历史),每次结果逐位相同,第一次和不融合的逐位相同。"""
+    M, N, K = 130, 70, 33
+    flags = (True, True, True, True)
+    A, B, bias, R = linear_inputs(M, N, K, seed=1)
+    a, b, bb, rr = rt.to_device(A), rt.to_device(B), rt.to_device(bias), rt.to_device(R)
+    outs = [lh.linear(a, b, M, N, K, bb, rr, relu=True, half_out=True) for _ in range(100)]
+    first = [rt.to_host(outs[0][0], np.float32, M * N), rt.to_host(outs[0][1], np.float16, M * N)]
+    want = unfused_chain(flags, a, b, bb, rr, M, N, K)
+    assert_bitwise(first[0], rt.to_host(want[0], np.float32, M * N))
+    assert_bitwise(first[1], rt.to_host(want[1], np.float16, M * N))
+    for c, c16 in outs[1:]:
+        assert_bitwise(rt.to_host(c, np.float32, M * N), first[0])
+        assert_bitwise(rt.to_host(c16, np.float16, M * N), first[1])
+
+
+@pytest.mark.parametrize("flags", VARIANTS, ids=VARIANT_IDS)
+def test_linear_half_output_from_cache(flags):
+    """输出拿的是缓存里带旧数据的 buffer(先整块填 0xFF,float 和 half 都是 NaN)时,结果仍和不融合的逐位相同:kernel 把
+    输出的每一格都写到了。确认 lh.linear 拿到的正是那两块旧 buffer。"""
+    has_bias, has_res, relu, h16 = flags
+    M, N, K = 130, 70, 33
+    A, B, bias, R = linear_inputs(M, N, K, seed=2)
+    a, b, bb, rr = rt.to_device(A), rt.to_device(B), rt.to_device(bias), rt.to_device(R)
+    want_c, want_c16 = unfused_chain(flags, a, b, bb, rr, M, N, K)
+    want = rt.to_host(want_c, np.float32, M * N), (rt.to_host(want_c16, np.float16, M * N) if h16 else None)
+    rt.empty_cache()
+    old = [rt.to_device(np.full(n, 0xFF, np.uint8)) for n in (4 * M * N, 2 * M * N)]
+    ids = [buf._mtl for buf in old]
+    del old   # 进缓存
+    c, c16 = lh.linear(a, b, M, N, K, bb if has_bias else None, rr if has_res else None, relu=relu, half_out=h16)
+    assert c._mtl is ids[0]
+    assert_bitwise(rt.to_host(c, np.float32, M * N), want[0])
+    if h16:
+        assert c16._mtl is ids[1]
+        assert_bitwise(rt.to_host(c16, np.float16, M * N), want[1])
+    else:
+        assert c16 is None
+
+
 # ================================================================== 2. 第 3 层
 
 def test_layer3_matmul_grids_and_flags():
@@ -160,6 +287,73 @@ def test_half_matmul_launches_exactly_128_threads(monkeypatch):
         lh.matmul(a, a, 1, 70, 70, 90, trans_a, trans_b)
     assert {name: block for name, block in seen} == {
         f"matmul_half_{x}{y}": (128, 1, 1) for x in "nt" for y in "nt"}
+
+
+@pytest.fixture
+def launches(monkeypatch):
+    """记下之后每次 launch 的 (kernel 名, grid)。"""
+    seen = []
+    real_launch = rt.Kernel.launch
+
+    def spy(kernel, grid, block, *args):
+        seen.append((kernel.name, rt._dim3(grid, "grid")))
+        return real_launch(kernel, grid, block, *args)
+    monkeypatch.setattr(rt.Kernel, "launch", spy)
+    return seen
+
+
+def test_linear_launches_exactly_128_threads(monkeypatch):
+    """16 个 linear_half* 都按 128 个线程发,grid 是 (列块, 行块)。"""
+    M, N, K = 70, 130, 90
+    a, b = rt.to_device(np.zeros(M * K, np.float16)), rt.to_device(np.zeros(K * N, np.float16))
+    bias, res = rt.to_device(np.zeros(N, np.float32)), rt.to_device(np.zeros(M * N, np.float32))
+    seen = []
+    real_launch = rt.Kernel.launch
+
+    def spy(kernel, grid, block, *args):
+        seen.append((kernel.name, rt._dim3(block, "block"), rt._dim3(grid, "grid")))
+        return real_launch(kernel, grid, block, *args)
+    monkeypatch.setattr(rt.Kernel, "launch", spy)
+    for has_bias, has_res, relu, h16 in VARIANTS:
+        lh.linear(a, b, M, N, K, bias if has_bias else None, res if has_res else None, relu, h16)
+    assert seen == [(linear_name(v), (128, 1, 1), (3, 2, 1)) for v in VARIANTS]
+
+
+def test_layer3_linear_checks_sizes():
+    a, b = rt.to_device(np.zeros(12, np.float16)), rt.to_device(np.zeros(20, np.float16))
+    with pytest.raises(ValueError, match="B 应该有 20 个 half"):
+        lh.linear(a, a, 3, 5, 4)
+    with pytest.raises(ValueError, match="bias 应该有 5 个"):
+        lh.linear(a, b, 3, 5, 4, bias=rt.to_device(np.zeros(4, np.float32)))
+    with pytest.raises(ValueError, match="residual 应该有 15 个"):
+        lh.linear(a, b, 3, 5, 4, residual=rt.to_device(np.zeros(14, np.float32)))
+
+
+@pytest.mark.parametrize("K", [8, 1000, 4096, 16384])
+def test_layer3_split_k(K, launches):
+    """拆 K:A 存成 K×M、B 存成 K×N,切成 8 段当一批算(matmul_half_tn,grid 第三维是 8)、再 column_sum 加起来。
+    和 numpy 比照文件开头的 γ_K 界(任何加法顺序都在这个界里);和不拆的比,两者各自离精确值不超过 γ_K·(|A|·|B|),
+    所以相差不超过两倍。K = 8 时每段只有 1 项。"""
+    M, N = 70, 130
+    A, B = rand(K, M).astype(np.float16), rand(K, N).astype(np.float16)
+    a, b = rt.to_device(A), rt.to_device(B)
+    launches.clear()
+    c = lh.matmul(a, b, 1, M, N, K, trans_a=True, split=8)
+    assert [name for name, _ in launches] == ["matmul_half_tn", "column_sum"]
+    assert launches[0][1] == (3, 2, 8)
+    got = blas.download(c, np.float32, (M, N))
+    check_half_product(got, A.T, B)
+    plain = blas.download(lh.matmul(a, b, 1, M, N, K, trans_a=True), np.float32, (M, N))
+    assert np.all(np.abs(got - plain) <= 2 * gamma(K) * ref64(np.abs(A.T), np.abs(B)))
+
+
+def test_layer3_split_k_rejects_other_shapes():
+    """拆 K 只在 batch = 1、trans_a、不 trans_b、K 被段数整除时成立(否则各段在内存里不连续),其余报错,不悄悄算错。"""
+    a = rt.to_device(np.zeros(4096, np.float16))
+    for batch, K, flags in [(2, 16, dict(trans_a=True)), (1, 16, dict()), (1, 16, dict(trans_a=True, trans_b=True)),
+                            (1, 12, dict(trans_a=True))]:
+        with pytest.raises(ValueError, match="拆 K"):
+            lh.matmul(a, a, batch, 4, 4, K, split=8, **flags)
 
 
 # ================================================================== 3. 第 4 层
@@ -374,7 +568,7 @@ def half_mm(mx, S):
     return lambda a, b, transpose_b=False: (trans if transpose_b else plain)(a, b)
 
 
-def test_gpt_matches_mlx_with_and_without_half():
+def test_gpt_matches_mlx_with_and_without_half(launches):
     """开关关着、开着,整个小 GPT 的 loss 和每个参数的梯度都和 MLX(float64)比。误差都是 max|差|/max|参照|。
     * 关着:和 test_transformer 的同名测试一样,容差 ε = 1e-5;key 的 bias 梯度在数学上恒为 0,单独看。
     * 开着:参照换成「在同样的地方舍入成 half、其余 float64」(half_mm)。两边还差在:我们的 float32 值和参照的 float64 值
@@ -402,10 +596,14 @@ def test_gpt_matches_mlx_with_and_without_half():
     def ours(mode):
         previous = half.set_matmul(mode)
         try:
+            launches.clear()
             loss = cross_entropy(model(idx), Tensor.from_numpy(targets.reshape(-1).astype(np.uint32)))
             loss.backward()
         finally:
             half.set_matmul(previous)
+        if mode == "half":   # 这次对拍覆盖到融合的 Linear 和拆 K(3 × 8 = 24 行,能被 8 整除)
+            assert "linear_half_bias_relu_h16" in [name for name, _ in launches]
+            assert (1, 1, 8) in [grid for name, grid in launches if name == "matmul_half_tn"]
         return loss.item(), [p.grad.numpy() for p in params]
 
     def theirs(mm):
@@ -531,3 +729,171 @@ def test_half_training_does_not_leak(half_mode):
         gc.enable()
     assert after - before < (1 << 20), f"50 步之后多占了 {(after - before) / 2**20:.1f} MB"
     assert buffers_after == buffers_before, f"50 步之后多了 {buffers_after - buffers_before} 个 DeviceBuffer"
+
+
+# ---------------------------------------------------------------- 拆 K:权重梯度 Aᵀ·dC
+
+@pytest.mark.parametrize("rows,split", [(48, True), (8, True), (50, False), (4, False)])
+def test_weight_grad_splits_only_when_rows_divide_by_8(rows, split, half_mode, launches):
+    """matmul 的反向里 dW = xᵀ·dC 的 K 是行数:能被 8 整除才拆(matmul_half_tn 的 grid 第三维是 8,后面跟一次 column_sum),
+    否则一次算完。dx = dC·Wᵀ(matmul_half_nt)从来不拆。"""
+    x = Tensor.from_numpy(rand(rows, 16), requires_grad=True)
+    out = matmul(x, Tensor.from_numpy(rand(16, 8), requires_grad=True))
+    launches.clear()
+    out._backward(blas.upload(rand(rows, 8)))
+    assert [grid for name, grid in launches if name == "matmul_half_tn"] == [(1, 1, 8 if split else 1)]
+    assert [grid for name, grid in launches if name == "matmul_half_nt"] == [(1, 1, 1)]
+    assert ("column_sum" in [name for name, _ in launches]) == split
+
+
+@pytest.mark.parametrize("width,out,split", [(384, 448, True), (448, 448, False), (64, 3072, True), (64, 3136, False)])
+def test_weight_grad_does_not_split_large_outputs(width, out, split, half_mode, launches):
+    """dW 的输出超过 SPLIT_MAX_BLOCKS(48)个 64×64 的块就不拆:块多了不拆也喂得饱 GPU,拆了反而多读写一遍部分和
+    (K = 4096 时 64 块以上拆了慢 7% 到 22%)。6×7 = 42 块、1×48 = 48 块拆;7×7 = 49 块、1×49 = 49 块不拆。"""
+    assert half.SPLIT_MAX_BLOCKS == 48
+    x = Tensor.from_numpy(rand(16, width), requires_grad=True)
+    result = matmul(x, Tensor.from_numpy(rand(width, out), requires_grad=True))
+    launches.clear()
+    result._backward(blas.upload(rand(16, out)))
+    assert [grid for name, grid in launches if name == "matmul_half_tn"] == [(-(-out // 64), -(-width // 64), 8 if split else 1)]
+    assert ("column_sum" in [name for name, _ in launches]) == split
+
+
+def test_no_split_for_attention_bmm_or_when_switched_off(half_mode, launches, monkeypatch):
+    """注意力的 bmm(n > 1 组)不拆;SPLIT_K = 1 时 n = 1 也不拆。"""
+    a, b = (Tensor.from_numpy(rand(3, 16, 9), requires_grad=True) for _ in range(2))
+    for out in (bmm(a, b, transpose_b=True), bmm(a, Tensor.from_numpy(rand(3, 9, 16), requires_grad=True))):
+        launches.clear()
+        out._backward(blas.upload(rand(3, 16, 16)))
+        assert {grid[2] for name, grid in launches if name.startswith("matmul_half")} == {3}
+        assert "column_sum" not in [name for name, _ in launches]
+    monkeypatch.setattr(half, "SPLIT_K", 1)
+    out = matmul(Tensor.from_numpy(rand(48, 16), requires_grad=True), Tensor.from_numpy(rand(16, 8), requires_grad=True))
+    launches.clear()
+    out._backward(blas.upload(rand(48, 8)))
+    assert [grid for name, grid in launches if name == "matmul_half_tn"] == [(1, 1, 1)]
+
+
+def test_split_weight_grad_against_reference_and_unsplit(half_mode, monkeypatch):
+    """拆 K 的 dW 是一次梯度检查:和 float64 参照(输入、上游梯度在同样的地方舍入成 half)比,γ_K 界;和不拆的(SPLIT_K = 1)
+    相差不超过 2·γ_K·(|x|ᵀ·|R|);两者不逐位相同(求和顺序确实变了)。K = 4096,输出 64×100,和 GPT 的 dW 一样「长 K、块少」。"""
+    rows, k_in, n_out = 4096, 64, 100
+    X, W0, R = rand(rows, k_in), rand(k_in, n_out), rand(rows, n_out)
+
+    def dW(split):
+        monkeypatch.setattr(half, "SPLIT_K", split)
+        out = matmul(Tensor.from_numpy(X, requires_grad=True), Tensor.from_numpy(W0, requires_grad=True))
+        return blas.download(out._backward(blas.upload(R))[1], np.float32, (k_in, n_out))
+    split, plain = dW(8), dW(1)
+    for got in (split, plain):
+        check_half_product(got, h(X).T, h(R))
+    assert np.all(np.abs(split - plain) <= 2 * gamma(rows) * ref64(np.abs(h(X).T), np.abs(h(R))))
+    assert not np.array_equal(split, plain)
+
+
+# ---------------------------------------------------------------- 融合的 Linear(epilogue)和不融合的逐位相同
+
+def graph_vjp(out, cotangent, leaves):
+    """从 out 出发、以 cotangent 为上游梯度走一遍反向,返回 leaves 各自收到的梯度(主机数组)。遍历和累加的写法照
+    Tensor.backward(倒着走拓扑序,同一个 Tensor 的几路梯度依次相加),只是不从标量起步、不缩放、不拆图。"""
+    grads, got = {id(out): blas.upload(cotangent)}, {}
+    for node in reversed(_topological_order(out)):
+        grad = grads.pop(id(node), None)
+        if grad is None:
+            continue
+        if node._backward is None:
+            got[id(node)] = grad
+            continue
+        for parent, g in zip(node._parents, node._backward(grad)):
+            if g is not None:
+                grads[id(parent)] = blas.add(grads[id(parent)], g, parent.size) if id(parent) in grads else g
+    return [blas.download(got[id(t)], np.float32, t.shape) for t in leaves]
+
+
+@pytest.mark.parametrize("relu,residual,half_copy", list(itertools.product([False, True], repeat=3)))
+def test_fused_linear_matches_unfused_bitwise(relu, residual, half_copy, half_mode, monkeypatch):
+    """layer4_transformer.linear 融合(一次 launch)和不融合(matmul、add_bias、add、relu 各自一个运算)比:前向输出、half 副本、
+    x / W / b / residual 的梯度全部逐位相同。72 行,dW 两边都拆 K。bias 有几列是特殊值:NaN、+inf、-inf、-0.0,
+    让 relu 的输入出现 NaN、±inf;融合的反向拿输出当掩码(fmax(NaN, 0) = 0,不放行),不融合的拿输入判断(NaN > 0 为假),
+    两者要一样。不做 relu 时 NaN、±inf 一直传到输出(两边一样),照样只比位。"""
+    M, K, N = 72, 33, 50
+    layer = Linear(K, N, np.random.default_rng(3))
+    bias = layer.bias.numpy()
+    bias[:4] = [np.nan, np.inf, -np.inf, -0.0]
+    layer.bias = Tensor.from_numpy(bias, requires_grad=True)
+    X, Rres, cot = rand(M, K), rand(M, N), rand(M, N)
+    results = []
+    for fuse in (False, True):
+        monkeypatch.setattr(half, "FUSE_EPILOGUE", fuse)
+        x, r = Tensor.from_numpy(X, requires_grad=True), Tensor.from_numpy(Rres, requires_grad=True)
+        out = linear(layer, x, relu=relu, residual=r if residual else None, half_copy=half_copy)
+        if fuse:
+            assert len(out._parents) == 3 + residual   # 一个运算
+            assert (out._half is not None) == half_copy
+        copy16 = out._half[1] if out._half is not None else lh.to_half(out.buf, out.size)
+        leaves = [x, layer.weight, layer.bias] + ([r] if residual else [])
+        results.append([out.numpy(), blas.download(copy16, np.float16, out.shape)] + graph_vjp(out, cot, leaves))
+    for got, want in zip(results[1], results[0]):
+        assert_bitwise(got, want)
+    if relu:
+        assert np.all(results[1][0][:, 0] == 0) and np.all(results[1][0][:, 2] == 0)   # NaN、-inf 那两列被 relu 挡住
+        assert results[1][4][0] == 0 and results[1][4][2] == 0 and results[1][4][1] != 0   # db:掩码挡住这两列,+inf 那列放行
+
+
+def test_fused_linear_without_graph_writes_no_half_copy(half_mode, launches):
+    """no_grad() 里(或者输入都不要梯度)结果不进计算图:发不写 C16 的 kernel,结果上不挂 half 副本(no_grad 的结果和叶子
+    一样不缓存 half 副本)。进计算图时才写、才挂。"""
+    layer = Linear(16, 24, np.random.default_rng(0))
+    x = Tensor.from_numpy(rand(40, 16))
+    with no_grad():
+        launches.clear()
+        out = linear(layer, x, relu=True, half_copy=True)
+    assert out._half is None and [name for name, _ in launches if name.startswith("linear")] == ["linear_half_bias_relu"]
+    launches.clear()
+    out = linear(layer, x, relu=True, half_copy=True)
+    assert out._half is not None and out._half[0] is out.buf
+    assert [name for name, _ in launches if name.startswith("linear")] == ["linear_half_bias_relu_h16"]
+
+
+def test_fused_gpt_launches_and_uses_the_half_copy(half_mode, launches, monkeypatch):
+    """一次前向:融合时每个 Linear 一次 launch(q、k、v、head 是 linear_half_bias,proj、out 带残差,fc 带 relu 并写 half 副本),
+    没有单独的 relu 和残差的 add;out 直接用 fc 写出的 half 副本,所以转 half 的次数比不融合时每层少一次。
+    no_grad() 里 fc 不写副本,两边转 half 的次数一样。"""
+    model = GPT(**GPT_SMALL, seed=0)
+    idx = rng.integers(0, GPT_SMALL["vocab"], (3, GPT_SMALL["context"]))
+    layers = GPT_SMALL["layers"]
+    counts = {}
+    for fuse in (False, True):
+        monkeypatch.setattr(half, "FUSE_EPILOGUE", fuse)
+        for grad in (True, False):
+            launches.clear()
+            if grad:
+                model(idx)
+            else:
+                with no_grad():
+                    model(idx)
+            names = [name for name, _ in launches]
+            counts[fuse, grad] = names.count("float_to_half")
+            if fuse:
+                assert names.count("linear_half_bias") == 3 * layers + 1
+                assert names.count("linear_half_bias_res") == 2 * layers
+                assert names.count("linear_half_bias_relu" + "_h16" * grad) == layers
+                assert "relu" not in names and "add" not in names
+            else:
+                assert not any(name.startswith("linear_half") for name in names)
+    assert counts[False, True] - counts[True, True] == layers
+    assert counts[False, False] == counts[True, False]
+
+
+@pytest.mark.parametrize("split", [1, 8])
+def test_gpt_training_fused_matches_unfused_bitwise(split, half_mode, monkeypatch):
+    """训练 20 步(MID:每次矩阵乘好几块、384 行,拆 K 时 dW 真的拆),融合和不融合每一步的 loss、最后的每个参数逐位相同。
+    拆不拆 K 各比一次:拆 K 会改变数值,两边要在同样的拆法下比。"""
+    monkeypatch.setattr(half, "SPLIT_K", split)
+    runs = []
+    for fuse in (False, True):
+        monkeypatch.setattr(half, "FUSE_EPILOGUE", fuse)
+        runs.append(train(20, MID, seed=5))
+    assert runs[0][0] == runs[1][0]
+    for a, b in zip(runs[0][1], runs[1][1]):
+        assert_bitwise(a, b)
