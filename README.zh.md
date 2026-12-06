@@ -38,7 +38,7 @@ OpenCUDA 是在 Apple Silicon 上从头自己写的一套做 AI 预训练和强�
 
 它是 Apple Silicon 上的一套开源 GPU 计算栈,按 CUDA 的层次组织,带着在 GPU 上预训练小模型和做强化学习所需的东西。它是从头写的独立实现:和 NVIDIA 的 CUDA 没有共用代码,不能运行现成的 CUDA 二进制。
 
-- **是什么。** 用 Metal Shading Language(MSL,写 Metal kernel 用的语言,基于 C++)写的 kernel、建在 Metal API 上的运行时、几个运算库,以及带 autograd、网络层和优化器的框架;在这之上,是一个小 GPT、一个在 GPU 上跑的、给强化学习用的 CartPole 环境,以及让矩阵乘用上 half 的混合精度。含注释,不含测试、示例和基准测试,核心四层约 2,500 行 Python 和 MSL,GPT 部分约 730 行,强化学习部分约 570 行,混合精度部分约 270 行。这些足够在 GPU 上端到端训练三个模型:MNIST 上的两层网络、一个小 GPT 和一个 CartPole 策略。每个 kernel 文件都把等价的 CUDA 写法放在 Metal 代码旁边,运行时的每个函数都写明它对应 CUDA 的哪个调用,所以懂 CUDA 的人读起来很顺;代码是写来从上往下读的。
+- **是什么。** 用 Metal Shading Language(MSL,写 Metal kernel 用的语言,基于 C++)写的 kernel、建在 Metal API 上的运行时、几个运算库,以及带 autograd、网络层和优化器的框架;在这之上,是一个小 GPT、一个在 GPU 上跑的、给强化学习用的 CartPole 环境,以及让矩阵乘用上 half 的混合精度。含注释,不含测试、示例和基准测试,核心四层约 2,760 行 Python 和 MSL,GPT 部分约 980 行,强化学习部分约 570 行,混合精度部分约 2,610 行。这些足够在 GPU 上端到端训练三个模型:MNIST 上的两层网络、一个小 GPT 和一个 CartPole 策略。每个 kernel 文件都把等价的 CUDA 写法放在 Metal 代码旁边,运行时的每个函数都写明它对应 CUDA 的哪个调用,所以懂 CUDA 的人读起来很顺;代码是写来从上往下读的。
 - **不能做什么。** 它不能运行现成的 CUDA 程序:既不能跑 CUDA 二进制,也不能跑没改过的 CUDA 项目(比如 PyTorch 的 CUDA 后端)。CUDA 方言垫片只翻译一小块刻意划定的 CUDA C++ 子集,目的是说明两边的差距有多薄,不是拿来跑真实程序。想让现成的 CUDA 代码在 Mac 上跑,去看 [CuMetal](https://github.com/Lulzx/cuda-metal)(把受支持的 CUDA C++ 和 PTX 编译成 Metal kernel)和 [mvcc](https://github.com/doximity/mvcc)(一个兼容 nvcc 的编译器,加一套建在 Metal 4 上的 CUDA 运行时)。OpenCUDA 也是有意做小的:运算只有一小撮,只有 float32,只用一块 GPU。
 - **名字。** *Open* 就是开源(open source):从 kernel 往上的整套东西都在这个仓库里,MIT 许可证。Python 包名是 `opencuda`。
 - **商标。** CUDA 是 NVIDIA Corporation 的商标,名字里用它只是为了说明这个项目对照的是哪一套技术栈。本项目和 NVIDIA、Apple 都没有关系,也没有得到它们的认可。
@@ -979,7 +979,7 @@ python3 assets/build/gen.py
 
 ## 这是谁写的
 
-这个项目是 Claude Mythos 5.2 写的。代码、测试和这份 README 都出自 Anthropic 的 Claude Mythos 5.2(在 Claude Code 里工作):它规划、验收,大部分实现和独立复核交给了 Claude Opus 5.5 子 agent。方向由 [@Justaboringname](https://github.com/Justaboringname) 定。
+这个项目是 Claude Mythos 5.2 写的。代码、测试和这份 README 都出自 Anthropic 的 Claude Mythos 5.2(在 Claude Code 里工作):它规划、验收,大部分实现和独立复核交给了 Claude Opus 5.5 子 agent。方向由 [@Justaboringname](https://github.com/Justaboringname) 定。一轮一轮是怎么做出来的,见 [HOW_IT_WAS_BUILT.md](HOW_IT_WAS_BUILT.md)(英文)。
 
 ## 许可证
 
