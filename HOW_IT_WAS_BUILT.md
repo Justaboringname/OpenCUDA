@@ -48,6 +48,21 @@ Training steps per second for a character-level GPT with 10.8 million parameters
 
 Round 2 only changed the default backend of the CartPole example (43 seconds to 12). The two smaller GPT configurations went from 28.4 to 424.6 and from 7.0 to 127.6 steps per second. The rows from "mixed precision" down were re-measured on December 5 with all seven versions loaded into one process and timed in turn; the first row is from the morning of December 4.
 
+## Against MLX on the same machine
+
+The same GPT was also written in MLX 0.29.3 and timed in the same process, on the same M5 Max. Steps per second at the largest size:
+
+| | Steps per second |
+|---|---|
+| OpenCUDA, mixed precision | 16.57 |
+| MLX, bfloat16, compiled | 7.66 |
+| MLX, float32, compiled | 6.20 |
+| OpenCUDA, float32 | 3.63 |
+
+Across the three sizes, OpenCUDA's mixed-precision path is 2.2 to 2.8 times as fast as MLX in bfloat16, and its float32 path is 1.2 to 1.7 times slower than MLX in float32. The advantage is the half-precision `matmul2d` path and the work done around it, not the framework as a whole. The MLX code was written by the same model, not tuned by MLX's developers, and the two are not numerically the same. The full table and its limits are in the [README](README.md#training-speed); the script and raw results are in [`paper/bench/`](paper/bench/).
+
+A draft paper covering all of this is in [`paper/opencuda.pdf`](paper/opencuda.pdf).
+
 ## How a round worked
 
 1. **Find where the time goes before changing anything.** GPU time per kernel, and the bytes each step binds. That showed the small configuration was limited by the number of kernel launches and the large one by memory bandwidth, so the two needed different fixes.

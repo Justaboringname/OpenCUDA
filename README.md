@@ -513,6 +513,21 @@ The counterparts in PyTorch and CUDA, from the docstrings of `layer4_half.py` an
 
 **Compared with nanoGPT.** nanoGPT's README says its shakespeare-char configuration (6 layers, 6 heads, width 384, context 256, batch 64, about 10.65 million parameters) trains 5,000 steps in about 3 minutes on one A100, about 28 steps per second, using PyTorch 2's compilation and bf16. That is its own published figure, not something measured here. The third row of the table is about the same size (10.81 million parameters; no dropout, no weight sharing between the output layer and the embedding, a vocabulary of 81), and runs at 16.97 steps per second, about 60% of that; it was 9.4 when mixed precision first went in, and about 0.8 before. The data, the vocabulary and the details of the structure differ, so read it only as an order of magnitude.
 
+**Compared with MLX on the same machine.** The same architecture was also trained in MLX 0.29.3, written the usual way (`mlx.nn` layers, MLX's built-in fast attention with a causal mask, its AdamW, and `mx.compile` over the whole update), with the same parameter counts. Both ran in one process and were timed in turn, five rounds per size: batch 64, random data, steps per second.
+
+| Variant | Default settings | Second row's settings | Third row's settings |
+|:--|--:|--:|--:|
+| OpenCUDA, `half` (mixed precision) | 422.0 | 125.7 | 16.57 |
+| OpenCUDA, `mpp` (float32) | 113.9 | 28.4 | 3.63 |
+| MLX, float32 | 114.4 | 34.0 | 5.53 |
+| MLX, float32, compiled | 134.7 | 36.7 | 6.20 |
+| MLX, bfloat16, compiled | 153.0 | 45.9 | 7.66 |
+| MLX, float16, compiled (the loss becomes NaN) | 156.7 | 46.4 | 7.68 |
+
+With 16-bit inputs, OpenCUDA is 2.76, 2.74 and 2.16 times as fast as MLX in bfloat16. In float32 it is the other way round: compiled MLX is 1.18, 1.29 and 1.71 times as fast as `mpp`. The advantage comes from the half `matmul2d` path and the work done around it: going to 16 bits makes MLX 1.14 to 1.25 times faster here, and OpenCUDA 3.7 to 4.6 times.
+
+This comparison has limits of its own. The two are not numerically the same: MLX stores the parameters in 16 bits, while OpenCUDA keeps parameters and gradients in float32 and rounds only the inputs of matrix multiplies. The MLX code was written by the same model that wrote OpenCUDA, not tuned by MLX's developers, and a newer MLX may use the same primitive. PyTorch's Metal backend was not measured. The script and the raw results of two full runs are in [`paper/bench/`](paper/bench/); the table is the second run, and the two agree within 2.4%. The half row reads a little lower than in the tables above because a background process was using about 6% of the GPU during these runs. A draft paper about the whole project is in [`paper/opencuda.pdf`](paper/opencuda.pdf).
+
 Costs and limits:
 
 - **The cache slows `naive` down.** Training the GPT with the `naive` matrix multiply is 5% to 9% slower with the cache than without: a reused buffer may still be in use by kernels in the queue, new reads and writes wait behind them, and kernels that could have overlapped run one after another.

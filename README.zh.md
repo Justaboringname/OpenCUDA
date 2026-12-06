@@ -513,6 +513,21 @@ prior in no respect of capacity, but movement in something that cannot
 
 **和 nanoGPT 比。** nanoGPT 的 README 说,它的 shakespeare-char 配置(6 层、6 头、宽 384、上下文 256、batch 64,约 1,065 万参数)在一块 A100 上约 3 分钟训练完 5,000 步,折合每秒约 28 步,用的是 PyTorch 2 的编译加 bf16。这是它自己的公开说法,不是这里量的。上表第三行和它差不多大(1,081 万参数;没有 dropout、不共享输出层权重、词表 81),这里是每秒 16.97 步,大约是它的六成;混合精度刚接上时是每秒 9.4 步,再之前约 0.8 步。两边的数据、词表和结构细节都不同,只能当量级看。
 
+**同一台机器上和 MLX 比。** 同样的结构也用 MLX 0.29.3 训练了一遍,按惯用写法写(`mlx.nn` 的层、MLX 内置的带因果掩码的快速注意力、它的 AdamW,整个更新过 `mx.compile`),参数个数完全相同。两边在同一个进程里轮着量,每个配置 5 轮:batch 64,随机数据,单位是每秒多少步。
+
+| 变体 | 默认配置 | 第二行的配置 | 第三行的配置 |
+|:--|--:|--:|--:|
+| OpenCUDA,`half`(混合精度) | 422.0 | 125.7 | 16.57 |
+| OpenCUDA,`mpp`(float32) | 113.9 | 28.4 | 3.63 |
+| MLX,float32 | 114.4 | 34.0 | 5.53 |
+| MLX,float32,compiled | 134.7 | 36.7 | 6.20 |
+| MLX,bfloat16,compiled | 153.0 | 45.9 | 7.66 |
+| MLX,float16,compiled(loss 变成 NaN) | 156.7 | 46.4 | 7.68 |
+
+输入是 16 位时,OpenCUDA 是 MLX(bfloat16)的 2.76、2.74、2.16 倍。float32 时反过来:compiled 的 MLX 是 `mpp` 的 1.18、1.29、1.71 倍。优势来自 half 的 `matmul2d` 这条路径和围绕它做的那些事:换成 16 位,MLX 在这里快 1.14 到 1.25 倍,OpenCUDA 快 3.7 到 4.6 倍。
+
+这个对比有它自己的限制。两边数值上不等价:MLX 把参数整个存成 16 位,OpenCUDA 的参数和梯度仍是 float32,只把矩阵乘的输入舍成 half。MLX 这一版是写 OpenCUDA 的同一个模型写的,不是 MLX 的开发者调过的,新版 MLX 也可能已经用上同一个 primitive。PyTorch 的 Metal 后端没有量。脚本和完整跑两遍的原始结果在 [`paper/bench/`](paper/bench/);表里是第二遍的数,两遍相差不超过 2.4%。half 那一行比上面几张表略低,是因为量的时候有个后台进程占着约 6% 的 GPU。讲整个项目的论文草稿在 [`paper/opencuda.pdf`](paper/opencuda.pdf)(英文)。
+
 代价和局限:
 
 - **缓存让 `naive` 变慢。** 用 `naive` 矩阵乘训练 GPT,有缓存比没缓存慢 5% 到 9%:回收的 buffer 可能还被排队中的 kernel 用着,新的读写要排在后面,本来能重叠的 kernel 被串成一条。

@@ -14,6 +14,8 @@ _Last updated: 2026-12-05_
 
 **`HOW_IT_WAS_BUILT.md`（2026-12-05 加，英文）。** 讲这个项目是怎么做出来的：分工、时间线、大配置从 A100 的约 3% 到约 61% 的表、每一轮的做法、用户起作用和模型出错的地方。**不放用户的原话 prompt，也不逐条列 prompt**（用户当天明确要求）：只说发了四十几条消息、没有给具体的实现指令、只是让它不断优化；关于用户那一侧不要讲太多，要提就转述。里面的数字（步/秒、行数、测试数）改了性能或代码之后要跟着改。README 里按部分写的行数（核心约 2,760、GPT 约 980、强化学习约 570、混合精度约 2,610）同一天按第 7 版之后的实际行数改过。
 
+**`paper/`（2026-12-05 加）。** `opencuda.tex` / `opencuda.pdf` 是讲整个项目的论文草稿（英文，另一个会话里的 Mythos 5.2 写的），`bench/gpt_train_bench.py` 和两份 `results_run*.json` 是同一台机器上和 MLX 0.29.3 的训练速度对比。结论：16 位输入时 OpenCUDA 的 half 是 MLX（bfloat16，compiled）的 2.76 / 2.74 / 2.16 倍（S / M / L：422.0 / 125.7 / 16.57 对 153.0 / 45.9 / 7.66）；float32 时反过来，compiled 的 MLX 是 `mpp` 的 1.18 / 1.29 / 1.71 倍。两遍最大相差 2.4%（主会话核过脚本和原始结果，没有重跑）。README 两个语言版里「同一台机器上和 MLX 比」那段是脚本从 `results_run2.json` 读数生成的；`HOW_IT_WAS_BUILT.md` 里有一小节摘要。要守的几条：对外必须带上三个限定（两边数值上不等价；MLX 那版是同一个模型写的、不是 MLX 开发者调的；PyTorch 的 Metal 后端没量），不许写成「比 MLX 快」而不说 float32 时更慢；作者栏用的是公开 ID（Justaboringname / Independent），日期行标着 Draft，要换成真名或投稿得用户说；重新生成 PDF 用 `tectonic --only-cached opencuda.tex`（不联网）。
+
 ## 这是什么
 
 Apple Silicon 上的开源版 CUDA：在 Apple GPU（Metal）上把 CUDA 技术栈的四层各做一个极小版，从上到下连通，端到端训练小模型。代码同时是写给人读的教程。2026-12-03 又在同样的四层上加了两部分：预训练一个字符级小 GPT，和用策略梯度做强化学习（GPU 上并行的 CartPole 环境）。
