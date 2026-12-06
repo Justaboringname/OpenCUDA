@@ -8,11 +8,11 @@
 \usepackage[hidelinks]{hyperref}
 \usepackage{url}
 
-% ---- fill in before submitting ----
+% ---- author block ----
 \newcommand{\paperauthor}{Justaboringname}
 \newcommand{\paperaffil}{Independent}
 \newcommand{\paperemail}{github.com/Justaboringname}
-% -----------------------------------
+% ----------------------
 
 \title{OpenCUDA: A Case Study of a Language Model Building\\ and Optimizing a GPU Training Stack for Apple Silicon}
 \author{\paperauthor\\ \small \paperaffil\\ \small \texttt{\paperemail}}
@@ -23,48 +23,53 @@
 
 \begin{abstract}
 We report a case study in which a large language model, Claude Mythos~5.2 directing
-Claude Opus~5.5 subagents, wrote a CUDA-like GPU compute stack for Apple silicon from
-scratch and then optimized it over seven measured rounds. The result, OpenCUDA, has the
-four layers of the CUDA stack (kernels, a runtime, libraries, and an autograd framework)
-built directly on Metal, in about 6{,}900 lines of Python and Metal Shading Language with
-2{,}029 tests. The human author sent 47 short messages, about 1{,}900 characters in total,
-none of which said how to implement anything. On an Apple M5~Max, training speed for a
-10.8-million-parameter character-level GPT went from about 0.8 to 17.0 steps per second, a
-factor of about 21: about 12 from a single change (mixed precision through Metal~4's
-\texttt{matmul2d}) and 1.8 from the seven rounds after it. The final speed is about 60\%
-of the 28 steps per second that the nanoGPT README reports for a model of the same size on
-an NVIDIA A100; we did not measure the A100 ourselves, and the two setups differ, so this
-is an order-of-magnitude comparison only. Measured on the same machine, the final stack
-trains the same model 2.2 to 2.8 times faster than MLX~0.29.3 in bfloat16, while its
-float32 path is 1.2 to 1.7 times slower than MLX in float32: the advantage comes from the
-half-precision \texttt{matmul2d} path and from the work done around it. We describe the process, the verification the
-model applied to its own work, two places where the model was wrong and the human
-corrected it, and the limits of what this study shows. Code and all measurements are
-public.
+subagents (mostly Claude Opus~5.5), wrote a CUDA-like GPU compute stack for Apple silicon
+and then optimized it over seven measured rounds. The result, OpenCUDA, has the four
+layers of the CUDA stack (kernels, a runtime, libraries, and an autograd framework) on
+Metal, in about 6{,}900 lines of Python and Metal Shading Language with 2{,}029 tests; its
+fastest matrix multiply calls Apple's \texttt{matmul2d} primitive. The human author sent
+47 short messages, about 1{,}900 characters in total; none said how to implement anything,
+though two changed the technical direction. On an Apple M5~Max, training speed for a
+10.8-million-parameter character-level GPT went from about 0.8 to 17.0 steps per second: a
+factor of about 12 from the first fix, which moved training from a plain kernel to
+\texttt{matmul2d} with half-precision inputs (about 4.6 of it without half precision), and 1.8 from the seven rounds after it. That is at most about 60\% of the speed
+the nanoGPT README implies for the same model size on an NVIDIA A100, which we did not
+measure. On the same machine the final stack trains this model about as fast as a current
+MLX release (0.32.5) does in bfloat16: 8 to 16\% faster at the two smaller sizes and
+level at the largest. It is 2.2 to 2.8 times faster than MLX~0.29.3, a release that
+predates MLX's support for the M5's Neural Accelerators. In float32, current MLX is 2.3
+to 2.8 times faster, though its float32 multiply on this hardware runs at reduced
+accuracy. We describe the process, the verification the model applied to its own work,
+two places where the model was wrong and the human corrected it, and the limits of what
+this study shows. The code, the tests and the MLX benchmark are public; the script behind
+the per-round timings was not kept.
 \end{abstract}
 
 \section{Introduction}
 
 Whether language models can do the engineering that machine learning itself depends on
 (kernels, runtimes, numerical libraries, training loops) is a question of practical
-interest. Benchmarks for agentic coding mostly measure short, self-contained tasks. This
-report documents one longer task end to end: a single session spanning about 55 hours from first
-message to last commit, in which a model designed, implemented, tested and repeatedly optimized a small GPU
-training stack, with a human who set goals and asked questions but wrote no code and gave
-no implementation advice.
+interest. This report documents one such task end to end: a single session of a little
+more than two days, from the evening of December~2 to the last code commit early on
+December~5, 2026, in which a model designed, implemented, tested and repeatedly optimized
+a small GPU training stack. The human set goals and asked questions but wrote no code and
+gave no implementation instructions; two of the human's messages did change the technical
+direction (Section~\ref{sec:errors}).
 
 The artifact is \emph{OpenCUDA}, an open-source stack for the Apple GPU organized in the
 same layers as NVIDIA's CUDA stack. It is an independent implementation: it shares no code
-with CUDA, cannot run existing CUDA programs or binaries, and is not affiliated with
-NVIDIA or Apple. It is small on purpose (a handful of operations, one GPU) but complete
-enough to train three models end to end on the GPU: an MNIST classifier, a
-character-level GPT, and a CartPole policy with the environments simulated on the GPU.
+with CUDA, cannot run existing CUDA programs or binaries, and is not affiliated with or
+endorsed by NVIDIA or Apple. CUDA is a trademark of NVIDIA Corporation; the name is used
+only to say which stack the project's layers mirror. OpenCUDA is small on purpose (a
+handful of operations, one GPU) but complete enough to train three models end to end on
+the GPU: an MNIST classifier, a character-level GPT, and a CartPole policy with the
+environments simulated on the GPU.
 
 This is a case study, not a controlled experiment. There is one run, one machine, one
 model configuration and no baseline agent. We make three contributions:
 \begin{itemize}
-\item a description of the system and of the process that produced it, including exactly
-  what the human contributed (Section~\ref{sec:process});
+\item a description of the system and of the process that produced it, including what the
+  human contributed (Section~\ref{sec:process});
 \item a per-round record of the optimization, in which all versions were re-measured in
   one process at the end (Section~\ref{sec:results});
 \item an account of where the model's conclusions were wrong and how that was caught
@@ -76,7 +81,7 @@ model configuration and no baseline agent. We make three contributions:
 
 OpenCUDA mirrors the four layers of the CUDA stack; each layer calls only the one below
 it. Nothing on the compute path uses MLX, Metal Performance Shaders, Accelerate or
-PyTorch.
+PyTorch \cite{paszke2019}.
 
 \begin{center}\small
 \begin{tabular}{lp{0.36\textwidth}p{0.40\textwidth}}
@@ -91,20 +96,35 @@ Layer & In CUDA & In OpenCUDA \\
 \end{tabular}
 \end{center}
 
-Every kernel file carries the equivalent CUDA source in its header, and a small
-translator turns a restricted subset of CUDA C++ into Metal Shading Language; tests
-translate those headers, run them on the GPU and compare them bit for bit with the
-handwritten kernels (16 files, 31 kernels). The CUDA side was never compiled by
+Sixteen of the twenty kernel files carry the equivalent CUDA source in their headers, and
+a small translator turns a restricted subset of CUDA C++ into Metal Shading Language;
+tests translate those headers, run them on the GPU and compare them bit for bit with the
+handwritten kernels (31 kernels). The other four files are outside that check: the \texttt{simdgroup\_matrix} and
+\texttt{matmul2d} multiplies carry only sketches of their CUDA counterparts, the file of
+half-precision kernels is built on \texttt{matmul2d}, which has no CUDA kernel form, and
+one optimizer kernel is outside the translator's subset. The CUDA side was never compiled by
 \texttt{nvcc} or run on NVIDIA hardware.
+
+The fastest matrix multiply, and the one training uses, is not hand-written arithmetic. It
+calls \texttt{matmul2d} from Apple's Metal Performance Primitives \cite{applempp}, a
+vendor-supplied multiply that the threads of one threadgroup execute together inside a
+kernel, comparable in role to NVIDIA's cuBLASDx \cite{cublasdx}. The speed results below
+depend on it.
 
 The runtime records kernel launches into an open Metal command buffer and commits them in
 batches, relies on Metal's hazard tracking for ordering between command buffers, and
-includes a caching allocator. Tensors, parameters and gradients are float32, because
-Apple GPUs have no 64-bit floating point. Under mixed precision, the two inputs of each
-matrix multiply are converted to half precision and multiplied with Metal~4's
-\texttt{matmul2d} with float accumulation and float32 output; gradients are scaled by
-$2^{14}$ in the backward pass to keep them out of the half-precision denormal range, in the
-manner of mixed-precision training on NVIDIA hardware \cite{micikevicius2018}.
+includes a caching allocator. Parameters, optimizer state and parameter gradients are
+float32; Apple GPUs have no 64-bit floating point. Under mixed precision, the two inputs
+of each matrix multiply are rounded to half precision and multiplied with
+\texttt{matmul2d}, which accumulates in float32. As first wired in, every result was
+written in float32; after the later optimization rounds several intermediates are stored
+in half precision only (queries, keys, values and some attention intermediates and gradients
+since round~5; softmax weights, the hidden activations of the MLP and further gradients
+since round~7). The backward pass
+starts from a fixed loss scale of $2^{14}$, which keeps most gradients out of the
+half-precision denormal range, after mixed-precision training on NVIDIA hardware
+\cite{micikevicius2018}. Unlike PyTorch's gradient scaler, the scale is never adjusted and
+overflow is not checked.
 
 The GPT is a decoder-only transformer in the style of GPT-2 and nanoGPT
 \cite{vaswani2017,radford2019,nanogpt}: pre-LayerNorm, ReLU, no dropout, trained with AdamW
@@ -137,7 +157,7 @@ Section~\ref{sec:errors}.
 Dec 2, 22:15 & first message \\
 Dec 3, 16:05 & first commit: four layers, MNIST at 96.12\%, eight matrix-multiply kernels \\
 Dec 3, 19:30 & GPT pre-training and CartPole reinforcement learning \\
-Dec 4, 04:14 & the human asks why training is below 10\% of an A100 \\
+Dec 4, 04:14 & the human questions the training speed \\
 Dec 4, 16:17 & mixed precision, caching allocator, faster column sum \\
 Dec 4, 18:09 -- Dec 5, 02:57 & seven rounds of optimization \\
 \bottomrule
@@ -149,14 +169,22 @@ Dec 4, 18:09 -- Dec 5, 02:57 & seven rounds of optimization \\
 binds. This showed that the smallest configuration was limited by the number of kernel
 launches and the largest by memory bandwidth, so they needed different fixes. (2)~The main
 model wrote a brief and a subagent implemented it, with every change behind its own switch.
-(3)~The main model re-measured, loading the old and new packages into one process and
-timing them alternately; the subagent's numbers were not taken as the result. (4)~The full
-test suite ran in four modes, including Metal's shader validation, and the output of every
-example was compared with the round before. Rounds 1, 4, 5 and 6 are bit-identical to
-their predecessors in training loss and in every parameter. (5)~Mutation testing: in each
-of the last three rounds, 25 to 41 deliberate bugs were inserted into the new code to see
-whether the tests noticed. In round~7, 31 of 34 were caught immediately, 2 after tests
-were added, and 1 was an equivalent change.
+(3)~The main model re-measured training speed itself, loading the old and new packages
+into one process and timing them alternately; a subagent's speed numbers were never taken
+as the result of a round. Some of the profiling figures quoted in
+Section~\ref{sec:results} (launch counts, bytes bound, GPU time per kernel) were measured
+by subagents. (4)~The full test suite ran in four modes, including Metal's shader
+validation, and the output of every example was compared with the round before. Rounds 4,
+5 and 6 are bit-identical to their predecessors over 200 training steps (for rounds 5 and
+6, the loss and every parameter on the two smaller GPT configurations, and over 40 steps
+on the largest); round~1
+left the printed output of every example unchanged; round~3 changes the order of one
+summation; round~7 adds three roundings to half precision and is bit-identical to round~6
+with its switches off. (5)~Mutation testing: in each of the last three rounds, 25 to 41
+deliberate bugs were written into the new code and 24 to 40 of them run, to see whether
+the tests noticed (one in round~5 and one in round~6 were left out because they risked
+hanging or aborting the process). In round~7, 31 of 34 were caught immediately, 2 after
+tests were added, and 1 was an equivalent change.
 
 \section{Results}
 \label{sec:results}
@@ -168,9 +196,12 @@ All measurements are from one Apple M5~Max (\texttt{Mac17,14}) running macOS~27.
 Table~\ref{tab:ladder} shows eight implementations of the same float32 matrix multiply
 at $N=2048$. Levels 0 to 4 follow a published CUDA optimization worklog \cite{siboehm};
 levels 5 to 7 use Metal's \texttt{simdgroup\_matrix} and Metal~4's \texttt{matmul2d}
-\cite{applempp}. Tile sizes are kept at $64\times64$ because larger tiles have been
-reported to produce silently wrong results \cite{mppbad}, which we reproduced on this
-machine.
+\cite{applempp}. The \texttt{matmul2d} kernels use a $64\times64$ tile with four
+SIMD-groups. A public report \cite{mppbad} found that tiles with a side of 256 or 512 can
+produce wrong results or NaN without any error, and that sides up to 128 were correct; we
+reproduced the failures on this machine with the report's method, though not on every
+attempt. The report did not test the exact style of call used here, which ran more than
+5{,}000 times during review without an error.
 
 \begin{table}[h]
 \centering
@@ -194,13 +225,24 @@ ref & numpy 2.0.2 on the CPU (Accelerate) & 2{,}489 \\
 \caption{Matrix multiply, $N=2048$, median of 6 batches of 20 back-to-back calls. The MLX
 line is a reference, not a ranking: its 20 calls are independent and may overlap on the
 GPU, while ours write the same output and run in sequence. Timed one call at a time, level
-6 and MLX measure 10{,}953 and 10{,}602.}
+6 and MLX~0.29.3 measure 10{,}953 and 10{,}602. MLX~0.29.3 predates MLX's Neural
+Accelerator support; timed the same way, MLX~0.32.5 measures 28{,}019 in float32 (with
+relaxed precision) and 36{,}050 in bfloat16 (Section~\ref{sec:mlx}).}
 \label{tab:ladder}
 \end{table}
 
-The half-precision kernel is about 2.7 times faster than the float one. Apple describes
-Neural Accelerators in the M5 GPU; that they are responsible for this difference is
-\emph{inferred} from throughput. No hardware counter confirming it was read.
+With the conversions included, the half-precision kernel is about 2.7 times faster than
+the float one. Apple describes a Neural Accelerator in each GPU core of the M5
+\cite{applem5}. That it is responsible for the difference is \emph{inferred}, not
+observed: in a separate microbenchmark, which was not kept in the repository,
+\texttt{matmul2d} with half inputs ran at about 45~TFLOP/s against about 21 for plain
+half-precision fused multiply-adds, while with float inputs it ran at about 12 against 11.
+Instruments has a Neural Accelerator utilization counter that could settle the
+question, but we did not record it: the command-line recorder could not select it, and
+\texttt{MTLDevice.counterSets} offers only timestamps on this machine. Current MLX
+reaches 28~TFLOP/s on float32 matrices of this size. Its kernels call the same primitive
+with the relaxed-precision option set, which OpenCUDA does not use, and its float32
+products are measurably less accurate (Section~\ref{sec:mlx}).
 
 \subsection{Training speed}
 
@@ -209,11 +251,21 @@ the median wall clock per step: S (context 64, width 128, 4 heads, 3 layers, 0.6
 parameters), M (128, 192, 6, 4; 1.84M) and L (256, 384, 6, 6; 10.81M). L is the size of
 nanoGPT's \texttt{shakespeare-char} configuration.
 
-The first version, with float32 and the naive matrix-multiply kernel, trained L at about
-0.8 steps per second. The first fix (mixed precision, the caching allocator and a
-segmented column sum, which had been taking 32\% to 46\% of GPU time) brought it to 9.45.
+The first version, with float32 and the naive kernel (level~1 of Table~\ref{tab:ladder}),
+trained L at about 0.8 steps per second. The first fix changed three things in one commit:
+training moved to \texttt{matmul2d} with half inputs, a caching allocator was added, and
+the column sum, which had been taking 32\% to 46\% of GPU time, was split into segments that
+are summed in parallel.
+Measured when that fix landed, L ran at 0.74 steps per second with the naive kernel, 3.67
+with \texttt{matmul2d} on float32 inputs and 9.42 with half inputs. Of the factor of about
+12, then, about 4.6 was available without half precision, by switching to a multiply the
+project already had (level~6) together with the allocator and the column sum; half
+precision and the plumbing around it account for the remaining 2.6.
 Table~\ref{tab:rounds} shows the seven rounds after that, re-measured at the end with the
-code of every round loaded into one process and timed in turn over five passes.
+code of every round loaded into one process and timed in turn over five passes. The script
+that did this was not kept, so Table~\ref{tab:rounds} cannot be regenerated from the
+repository; the benchmark of Section~\ref{sec:mlx}, which is in the repository,
+reproduces its last row to within 3.5\% in each of four runs.
 
 \begin{table}[h]
 \centering
@@ -247,26 +299,40 @@ not from the rounds that removed launches (1 and 6).
 On real text (2.56 million characters of public-domain translations of Plato and
 Aristotle), the default S configuration trains 3{,}000 steps in 7.2 seconds to a
 validation loss of 1.2206 nats, against 1.5704 for a table of counts over the preceding
-three characters. The float32 paths reach 1.2202. Round~7 is the only round that changes
-numerical results (three additional roundings to half); the others are bit-identical or
-change only the order of a summation.
+three characters. The float32 paths reach 1.2202. Round~7 is the only round that adds
+roundings (three, to half precision); round~3 reorders one summation, and the other
+rounds do not change results. With round~7 the validation loss moved from 1.2193 to
+1.2206 on S, and from 1.1285 to 1.1323 on M after 6{,}000 steps. The M figure is noisy:
+with round~7's switches on, changing only the order of a summation moves it between
+1.1295 and 1.1340. The size of the shift is therefore uncertain, but none of those runs
+came back down to 1.1285.
 
-\paragraph{Comparison with an A100.} The nanoGPT README reports about 3 minutes for
-5{,}000 steps of its 10.65M-parameter \texttt{shakespeare-char} model on one A100, about
-28 steps per second, using PyTorch~2 compilation and bfloat16 \cite{nanogpt}. Our L
-configuration (10.81M parameters) runs at 16.97, about 60\% of that figure, up from about
-3\%. We did not measure an A100. The reported figure includes evaluation time, so 28 is a
-lower bound and the real gap is at least 1.65 times; the data, vocabulary and model
-details differ. The comparison should be read as an order of magnitude.
+\paragraph{Comparison with an A100.} The nanoGPT README reports that its
+\texttt{shakespeare-char} run (10.65M parameters, 5{,}000 steps) takes about 3 minutes on
+one A100 \cite{nanogpt}, which works out to about 28 steps per second; nanoGPT's defaults
+use PyTorch~2 compilation and bfloat16. Our L configuration (10.81M parameters) runs at
+16.97, about 60\% of that figure, up from about 3\%. We did not measure an A100, and 28
+understates it: by that run's configuration, the 3 minutes also cover 21 evaluations of
+200 batches on each of two data splits (about 8{,}400 forward passes) and the compilation
+itself. The A100's training-only speed is therefore above 28, and 60\% is an upper bound
+on our share of it. The data, vocabulary and model details (dropout, activation) differ as
+well. The comparison should be read as an order of magnitude.
 
 \subsection{Comparison with MLX on the same machine}
+\label{sec:mlx}
 
-We trained the same architecture in MLX~0.29.3 \cite{mlx}, written idiomatically
-(\texttt{mlx.nn} layers, MLX's built-in fast scaled-dot-product attention with a causal
-mask, its AdamW optimizer, and \texttt{mx.compile} over the whole update), with
-identical parameter counts. Both frameworks ran in one process, timed in turn for five
-rounds per size on random data; Table~\ref{tab:mlx} gives the median wall clock per step
-from the second of two full runs, which agreed within 2.5\%.
+We trained the same architecture in MLX \cite{mlx}, written idiomatically (\texttt{mlx.nn}
+layers, MLX's built-in fast scaled-dot-product attention with a causal mask, its AdamW
+optimizer, and \texttt{mx.compile} over the whole update), with identical parameter
+counts. Both frameworks ran in one process, timed in turn for five rounds per size on
+random data, and every comparison was run twice.
+
+The MLX version matters. MLX added support for the M5's Neural Accelerators in version
+0.30.0 (November 2025) \cite{mlx030}, and its kernels for them call the same
+\texttt{matmul2d} primitive. We first measured against MLX~0.29.3 (October 2025), the
+version that happened to be installed on the test machine; it predates that support, and
+its binaries contain no \texttt{matmul2d} path. We then measured against 0.32.5, the
+release current at the time of writing. Table~\ref{tab:mlx} gives both.
 
 \begin{table}[h]
 \centering\small
@@ -274,42 +340,82 @@ from the second of two full runs, which agreed within 2.5\%.
 \toprule
 Variant & S & M & L \\
 \midrule
-OpenCUDA, mixed precision (half \texttt{matmul2d}) & 422.0 & 125.7 & 16.57 \\
-OpenCUDA, float32 (\texttt{matmul2d}) & 113.9 & 28.4 & 3.63 \\
+\multicolumn{4}{l}{\emph{Against MLX 0.32.5 (Python 3.14.6, numpy 2.5.5)}} \\
+OpenCUDA, mixed precision (half \texttt{matmul2d}) & 430.2 & 127.2 & 16.39 \\
+OpenCUDA, float32 (see caption) & 113.6 & 28.6 & 3.61 \\
+MLX 0.32.5, float32 & 242.0 & 58.5 & 9.67 \\
+MLX 0.32.5, float32, compiled & 317.7 & 65.6 & 9.99 \\
+MLX 0.32.5, bfloat16, compiled & 397.7 & 110.0 & 16.50 \\
+MLX 0.32.5, float16, compiled (loss becomes NaN) & 403.3 & 110.9 & 16.64 \\
 \midrule
-MLX, float32 & 114.4 & 34.0 & 5.53 \\
-MLX, float32, compiled & 134.7 & 36.7 & 6.20 \\
-MLX, bfloat16, compiled & 153.0 & 45.9 & 7.66 \\
-MLX, float16, compiled (loss becomes NaN) & 156.7 & 46.4 & 7.68 \\
+\multicolumn{4}{l}{\emph{Against MLX 0.29.3 (Python 3.9.13, numpy 2.0.2)}} \\
+OpenCUDA, mixed precision (half \texttt{matmul2d}) & 422.0 & 125.7 & 16.57 \\
+OpenCUDA, float32 (see caption) & 113.9 & 28.4 & 3.63 \\
+MLX 0.29.3, float32 & 114.4 & 34.0 & 5.53 \\
+MLX 0.29.3, float32, compiled & 134.7 & 36.7 & 6.20 \\
+MLX 0.29.3, bfloat16, compiled & 153.0 & 45.9 & 7.66 \\
+MLX 0.29.3, float16, compiled (loss becomes NaN) & 156.7 & 46.4 & 7.68 \\
 \bottomrule
 \end{tabular}
-\caption{Training steps per second, same machine, same process, batch 64. The benchmark
-script and raw results accompany the paper source (\texttt{paper/bench/}).}
+\caption{Training steps per second, same machine, same process, batch 64; median wall
+clock per step. Upper block: the first of two runs (every cell of the two agrees within
+4.4\%). Lower block: the second of two runs (within 2.5\%). OpenCUDA's float32 row uses
+\texttt{matmul2d} in the linear layers only: attention uses a plain batched multiply, and
+the multiply-related fusions of rounds 3, 4, 5 and 7 apply only to the half-precision
+path. Scripts and raw results are in \texttt{paper/bench/}.}
 \label{tab:mlx}
 \end{table}
 
-Two things stand out. In float32, MLX is faster than OpenCUDA at every size, by 1.18,
-1.29 and 1.71 times: as a general framework it is the better-engineered of the two. With
-16-bit inputs the order reverses: OpenCUDA's mixed-precision path is 2.76, 2.74 and 2.16
-times faster than MLX in bfloat16. MLX gains only about 1.2 times from 16-bit types here,
-while the \texttt{matmul2d} kernel with half inputs is about 2.7 times faster than with
-float inputs, and the optimization rounds were aimed at keeping that gain end to end.
+\paragraph{16-bit precision.} Against current MLX, OpenCUDA's mixed-precision path is
+slightly faster at the two smaller sizes and level at the largest. Across the two runs it
+is 1.08 to 1.11 times as fast as MLX~0.32.5 in bfloat16 at S, 1.15 to 1.16 at M, and 0.99
+to 1.01 at L. Against MLX~0.29.3 the same ratios were 2.76, 2.74 and 2.16. Between the
+two releases MLX's bfloat16 speed on this model rose by factors of about 2.6, 2.4 and
+2.2, and the earlier gap is gone. The releases in between added MLX's Neural Accelerator
+support, which is the likely reason; we did not isolate it.
 
-This comparison has limits of its own. The MLX variants store parameters in 16 bits,
-whereas OpenCUDA keeps parameters and gradients in float32 and rounds only matrix-multiply
-inputs, so the two are not numerically equivalent; pure float16 training in MLX produced
-NaN losses with default AdamW settings and is listed for speed only. The MLX code was
-written by the same model that wrote OpenCUDA, not by MLX's developers, and a later MLX
-release may use the same primitive. PyTorch's Metal backend was not measured. During these
-runs the L configuration measured 16.6 steps per second rather than the 17.0 of
-Table~\ref{tab:rounds}; a background process was using about 6\% of the GPU.
+The primitive alone did not bring OpenCUDA to this level. With half-precision
+\texttt{matmul2d} just wired in (the start row of Table~\ref{tab:rounds}), it ran at
+about 0.2, 0.5 and 0.6 of current MLX's bfloat16 speed at S, M and L; the seven rounds
+brought it to parity.
+
+\paragraph{float32.} Compiled MLX~0.32.5 is 2.7 to 2.8, 2.3 and 2.8 times faster than
+OpenCUDA in float32 at S, M and L. Two differences bear on that figure; we did not measure how much
+each contributes. OpenCUDA's float32 path is the less optimized of its two: its attention
+uses a plain batched multiply, and most of the later rounds' fusions do not reach it
+(compiled MLX~0.29.3 was already 1.2 to 1.7 times faster). And the two sides may not be
+doing the same arithmetic. The source of MLX~0.32.5 sets the relaxed-precision option of
+\texttt{matmul2d}, which the header describes as allowing the implementation to sacrifice
+accuracy for performance; OpenCUDA leaves it off. Measured on this machine, the float32
+product of two random $2048\times2048$ matrices has a relative error of
+0.077\% in MLX~0.32.5, against 0.00008\% in MLX~0.29.3 and in numpy on the CPU. Rounding
+both inputs to half precision before an exact product gives 0.029\%. For these square products, then, current MLX's float32 multiply is
+less accurate than a half-input multiply. We did not measure the shapes that occur in
+training, but the float32 rows of the upper block should not be read as a like-for-like
+comparison.
+
+\paragraph{Limits.} The two sides are not numerically equivalent in 16 bits either: the
+MLX variants store parameters in 16 bits, while OpenCUDA keeps parameters, optimizer state
+and parameter gradients in float32, rounds matrix-multiply inputs to half and stores some
+intermediates in half only; MLX's AdamW applies no bias correction by default, and
+OpenCUDA's does. Pure float16 training in MLX produced NaN losses with these settings and
+is listed for speed only. The MLX code was written by the same model that wrote OpenCUDA,
+not by MLX's developers. The variants were timed in a fixed order within each round. The
+two blocks of Table~\ref{tab:mlx} come from different Python environments; OpenCUDA's own
+rows differ by at most 2\% between them. PyTorch's Metal backend \cite{pytorchmps} was
+not measured. In all four runs L measured 16.4 to 16.6 steps per second rather than the
+17.0 of Table~\ref{tab:rounds}; the cause was not isolated.
 
 \subsection{Other workloads}
 
 A $784\to128\to10$ MNIST classifier trains one epoch in about a second to 96.12\% test
-accuracy. With 4{,}096 parallel CartPole environments, the mean episode length first
-exceeds 475 at update 30 (seed 0), and after 60 updates (about 12 seconds) the greedy
-policy balances for the full 500 steps in all 4{,}096 test episodes.
+accuracy, with the input normalization of PyTorch's MNIST example; that normalization was
+added after a run without it reached 92.86\%. The CartPole physics is float32 and was
+checked against the source of Gymnasium's CartPole-v1 \cite{gymnasium}, not against its
+output. With 4{,}096 parallel environments, the mean episode length first exceeds 475 at
+update 30 with seed 0, and at updates 39 and 36 with seeds 1 and 2. After 60 updates
+(about 12 seconds) the greedy policy balances for the full 500 steps in 4{,}096 of
+4{,}096 test episodes with seed 0, and in 4{,}093 and 4{,}084 with seeds 1 and 2.
 
 \section{Where the model was wrong}
 \label{sec:errors}
@@ -317,13 +423,15 @@ policy balances for the full 500 steps in all 4{,}096 test episodes.
 \paragraph{A false negative on the accelerator path.} Asked why training was slow and why
 it was not using the half-precision path, the model first replaced each matrix multiply
 with the half-precision kernel, converting the inputs on every call. End to end this was
-no faster than float32, and the model reported that the path gave no speedup. The human
-did not accept the conclusion. Decomposed, the kernel was 2.7 times faster; the gain was
-being lost to per-call conversions, explicit transposes in the backward pass, a naive
-batched multiply, and a fresh buffer for every output. Fixing those four produced the
-largest single gain in the project (0.8 to 9.45 steps per second). The general lesson is
-that an end-to-end null result for a faster kernel should be decomposed to the kernel
-level before it is reported.
+no faster than \texttt{matmul2d} with float32 inputs, and the model reported that the path
+gave no speedup. The human did not accept the conclusion. Decomposed, the kernel was 2.7
+times faster; the gain was being lost to per-call conversions, explicit transposes in the
+backward pass, a plain batched multiply, and a fresh buffer for every output. With those
+four fixed, and with the caching allocator and the faster column sum in place, the half
+path ran 2.6 times faster than float32 \texttt{matmul2d} on L (9.42 against 3.67 steps
+per second), and L as a whole went from 0.8 to 9.45, the largest single step in the
+project. The general lesson is that an end-to-end null
+result for a faster kernel should be decomposed to the kernel level before it is reported.
 
 \paragraph{A self-imposed constraint.} The model had given itself a 2{,}500-line budget
 for the core layers and was rejecting changes because of it. The human had never asked for
@@ -344,74 +452,102 @@ ended the effort at round~7.
 \begin{itemize}
 \item \textbf{One run.} There is no repetition, no other model and no human-engineer
   baseline. We cannot say how typical this outcome is.
-\item \textbf{The A100 was not measured}, as discussed above.
-\item \textbf{The framework comparison is narrow.} One architecture, one version of MLX,
-  random data, and an MLX implementation that its developers did not tune. PyTorch's Metal
-  backend was not measured. OpenCUDA supports a handful of operations; MLX is a general
-  framework.
+\item \textbf{The A100 was not measured}, and the published figure understates it
+  (Section~\ref{sec:results}). ``About 60\%'' is an upper bound.
+\item \textbf{The MLX comparison is narrow.} One architecture, random data, a fixed order
+  of variants, two MLX releases, and an MLX implementation that its developers did not
+  tune; the two sides are not numerically equivalent. PyTorch's Metal backend was not
+  measured. OpenCUDA supports a handful of operations; MLX is a general framework.
 \item \textbf{The starting point was the model's own.} The first version was simple by
-  design. Of the factor of 21, about 12 came from the first fix and 1.8 from the seven
-  rounds after it.
+  design and used the naive kernel although a faster one already existed in the project.
+  Of the factor of 21, about 12 came from the first fix (about 4.6 of that
+  without half precision) and 1.8 from the seven rounds after it. Against the
+  project's own float32 \texttt{matmul2d} path, the final mixed-precision path is 4.6
+  times faster on L (3.66 against 16.91 steps per second).
+\item \textbf{Not everything can be regenerated.} The script and raw timings behind
+  Table~\ref{tab:rounds}, and the microbenchmark behind the Neural Accelerator inference,
+  were not kept.
+\item \textbf{Mixed precision was exercised narrowly.} The loss scale is fixed and
+  overflow is not checked. Rounding error was measured only on GPTs with 4{,}096 to
+  16{,}384 positions per batch; half precision was not validated on the MNIST and CartPole
+  examples.
 \item \textbf{Small models.} NVIDIA lists the A100's peak half-precision throughput as
-  312~TFLOPS; single kernels here measure 35 to 50. A model large enough to fill an A100
-  would show a much larger gap.
+  312~TFLOPS \cite{a100}; single kernels here measure 35 to 50. A model large enough to
+  fill an A100 would show a much larger gap.
 \item \textbf{One machine}, and GPU clocks vary with temperature and load.
-\item \textbf{The Neural Accelerator attribution is inferred}, not observed.
+\item \textbf{The Neural Accelerator attribution is inferred} from one microbenchmark, not
+  observed; the Instruments counter that could confirm it was not recorded.
 \item \textbf{The human's messages mattered.} Two of 47 changed the technical direction.
-  ``No implementation advice'' does not mean ``no human contribution''.
+  ``No implementation instructions'' does not mean ``no human contribution''.
 \item \textbf{Self-reported process.} The message count, the timeline and the description
   of the workflow come from the session's own records and were compiled by the model.
 \end{itemize}
 
 \section{Related work}
 
-MLX \cite{mlx} and PyTorch's Metal backend \cite{paszke2019} are the standard ways to
-train on Apple GPUs; OpenCUDA is not a replacement for them, and uses MLX as a test
-reference and as the baseline in Section~\ref{sec:results}. CuMetal \cite{cumetal} and mvcc \cite{mvcc} address the different problem of
-running existing CUDA code on Metal. The techniques used in the optimization rounds are
-established ones: mixed-precision training with loss scaling \cite{micikevicius2018},
-fused epilogues and split-$K$ reductions as in cuBLASLt, and attention implementations
-that avoid materializing intermediates \cite{dao2022}. What is reported here is not a new
-technique but a record of a model selecting, implementing and verifying them.
+MLX \cite{mlx} and PyTorch's Metal backend \cite{pytorchmps} are the standard ways to
+train on Apple GPUs. OpenCUDA is not a replacement for them; it uses MLX as a test
+reference and as the baseline in Section~\ref{sec:mlx}, and MLX itself has supported the
+M5's Neural Accelerators since version 0.30.0 \cite{mlx030}. CuMetal \cite{cumetal} and
+mvcc \cite{mvcc} address the different problem of running existing CUDA code on Metal.
+The techniques used in the optimization rounds are established ones: mixed-precision
+training with loss scaling \cite{micikevicius2018}, fused epilogues and split-$K$
+reductions as in cuBLASLt \cite{cublas}, and fusing attention into fewer kernels. Unlike
+FlashAttention \cite{dao2022}, the fused attention here still stores the softmax weights
+(in half precision) instead of recomputing them. What is reported here is not a new
+technique but a record of a model selecting, implementing and verifying known ones.
 
 \section{Conclusion}
 
 In one session and with 47 short human messages, a language model produced a working
 four-layer GPU training stack on Metal and improved its training speed on a
-10.8M-parameter GPT by a factor of about 21, to roughly 60\% of a published A100 figure
-for a model of that size. The model's verification of its own work (same-process
-re-measurement, bit-identity checks, mutation testing) was more thorough than its
-judgment about what to try: its largest gain followed a conclusion it had gotten wrong and
-a human had questioned. On the same machine the result is faster than MLX in 16-bit
-precision and slower in float32; a measured A100 and PyTorch's Metal backend remain to be
+10.8M-parameter GPT by a factor of about 21, to at most about 60\% of a published A100
+figure for a model of that size. Most of that factor was the first fix, which moved training from a naive
+kernel to Apple's \texttt{matmul2d} with half-precision inputs. The
+model's verification of its own work (same-process re-measurement, bit-identity checks,
+mutation testing) was more thorough than its judgment about what to try: its largest gain
+followed a conclusion it had gotten wrong and a human had questioned. On the same machine
+the result trains this model about as fast as current MLX does in 16-bit precision, and
+more slowly in float32. A measured A100 and PyTorch's Metal backend remain to be
 compared.
 
 \section*{Code and data}
 \url{https://github.com/Justaboringname/OpenCUDA} (MIT license). The repository contains
-the code, the tests, the raw matrix-multiply measurements and a longer account of every
-optimization, including those that were tried and dropped.
+the code, the tests, the raw matrix-multiply measurements, the benchmark scripts and raw
+results for Section~\ref{sec:mlx} (\texttt{paper/bench/}), and a longer account of every
+optimization, including those that were tried and dropped. It does not contain the script
+or raw timings behind Table~\ref{tab:rounds}, or the microbenchmark behind the Neural
+Accelerator inference.
 
 \section*{Statement on the use of AI}
 All code, tests, benchmarks and documentation in OpenCUDA were written by Claude
 Mythos~5.2 and Claude Opus~5.5 (Anthropic) working in Claude Code. This manuscript was
-drafted by Claude Mythos~5.2 from the repository's records and reviewed by the author, who
-takes responsibility for its content. The models are not listed as authors.
+drafted by Claude Mythos~5.2 from the repository's records, checked against those records
+by a separate Claude Opus~5.5 pass, and reviewed by the author, who takes responsibility
+for its content. The models are not listed as authors.
 
 \begin{thebibliography}{99}
 \bibitem{vaswani2017} A. Vaswani et al. Attention is all you need. \emph{NeurIPS}, 2017.
 \bibitem{radford2019} A. Radford et al. Language models are unsupervised multitask learners. OpenAI, 2019.
-\bibitem{nanogpt} A. Karpathy. nanoGPT. \url{https://github.com/karpathy/nanoGPT}.
+\bibitem{nanogpt} A. Karpathy. nanoGPT. \url{https://github.com/karpathy/nanoGPT}. Accessed December 2026.
 \bibitem{loshchilov2019} I. Loshchilov and F. Hutter. Decoupled weight decay regularization. \emph{ICLR}, 2019.
 \bibitem{micikevicius2018} P. Micikevicius et al. Mixed precision training. \emph{ICLR}, 2018.
 \bibitem{dao2022} T. Dao et al. FlashAttention: Fast and memory-efficient exact attention with IO-awareness. \emph{NeurIPS}, 2022.
 \bibitem{paszke2019} A. Paszke et al. PyTorch: An imperative style, high-performance deep learning library. \emph{NeurIPS}, 2019.
-\bibitem{mlx} Apple. MLX. \url{https://github.com/ml-explore/mlx}.
-\bibitem{applempp} Apple. Metal Performance Primitives Programming Guide.
-\bibitem{siboehm} S. Boehm. How to optimize a CUDA matmul kernel for cuBLAS-like performance: a worklog. \url{https://siboehm.com/articles/22/CUDA-MMM}.
-\bibitem{mppbad} aditvenk. mpp-bad-examples. \url{https://github.com/aditvenk/mpp-bad-examples}.
-\bibitem{cumetal} CuMetal. \url{https://github.com/Lulzx/cuda-metal}.
-\bibitem{mvcc} mvcc. \url{https://github.com/doximity/mvcc}.
+\bibitem{pytorchmps} PyTorch. MPS backend. \url{https://pytorch.org/docs/stable/notes/mps.html}. Accessed December 2026.
+\bibitem{mlx} A. Hannun, J. Digani, A. Katharopoulos, and R. Collobert. MLX: Efficient and flexible machine learning on Apple silicon. 2023. \url{https://github.com/ml-explore}.
+\bibitem{mlx030} MLX v0.30.0 release notes, November 2025. \url{https://github.com/ml-explore/mlx/releases/tag/v0.30.0}.
+\bibitem{applempp} Apple. Metal Performance Primitives Programming Guide. \url{https://developer.apple.com/download/files/Metal-Performance-Primitives-Programming-Guide.pdf}. Accessed December 2026.
+\bibitem{applem5} Apple. Accelerate your machine learning workloads with the M5 and A19 GPUs. Tech talk. \url{https://developer.apple.com/videos/play/tech-talks/111432/}. Accessed December 2026.
+\bibitem{siboehm} S. Boehm. How to optimize a CUDA matmul kernel for cuBLAS-like performance: a worklog. 2022. \url{https://siboehm.com/articles/22/CUDA-MMM}.
+\bibitem{mppbad} aditvenk. mpp-bad-examples. \url{https://github.com/aditvenk/mpp-bad-examples}. Accessed December 2026.
+\bibitem{cublasdx} NVIDIA. cuBLASDx documentation. \url{https://docs.nvidia.com/cuda/cublasdx/}. Accessed December 2026.
+\bibitem{cublas} NVIDIA. cuBLAS documentation (cuBLASLt API). \url{https://docs.nvidia.com/cuda/cublas/}. Accessed December 2026.
+\bibitem{a100} NVIDIA. NVIDIA A100 Tensor Core GPU datasheet. \url{https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/a100/pdf/nvidia-a100-datasheet-us-nvidia-1758950-r4-web.pdf}. Accessed December 2026.
+\bibitem{cumetal} CuMetal. \url{https://github.com/Lulzx/cuda-metal}. Accessed December 2026.
+\bibitem{mvcc} mvcc. \url{https://github.com/doximity/mvcc}. Accessed December 2026.
 \bibitem{makoviychuk2021} V. Makoviychuk et al. Isaac Gym: High performance GPU-based physics simulation for robot learning. arXiv:2108.10470, 2021.
+\bibitem{gymnasium} M. Towers et al. Gymnasium: A standard interface for reinforcement learning environments. arXiv:2407.17032, 2024.
 \bibitem{williams1992} R. J. Williams. Simple statistical gradient-following algorithms for connectionist reinforcement learning. \emph{Machine Learning}, 8:229--256, 1992.
 \bibitem{barto1983} A. G. Barto, R. S. Sutton, and C. W. Anderson. Neuronlike adaptive elements that can solve difficult learning control problems. \emph{IEEE Trans. Systems, Man, and Cybernetics}, 13(5):834--846, 1983.
 \end{thebibliography}

@@ -513,20 +513,35 @@ prior in no respect of capacity, but movement in something that cannot
 
 **和 nanoGPT 比。** nanoGPT 的 README 说,它的 shakespeare-char 配置(6 层、6 头、宽 384、上下文 256、batch 64,约 1,065 万参数)在一块 A100 上约 3 分钟训练完 5,000 步,折合每秒约 28 步,用的是 PyTorch 2 的编译加 bf16。这是它自己的公开说法,不是这里量的。上表第三行和它差不多大(1,081 万参数;没有 dropout、不共享输出层权重、词表 81),这里是每秒 16.97 步,大约是它的六成;混合精度刚接上时是每秒 9.4 步,再之前约 0.8 步。两边的数据、词表和结构细节都不同,只能当量级看。
 
-**同一台机器上和 MLX 比。** 同样的结构也用 MLX 0.29.3 训练了一遍,按惯用写法写(`mlx.nn` 的层、MLX 内置的带因果掩码的快速注意力、它的 AdamW,整个更新过 `mx.compile`),参数个数完全相同。两边在同一个进程里轮着量,每个配置 5 轮:batch 64,随机数据,单位是每秒多少步。
+**同一台机器上和 MLX 比。** 同样的结构也用 MLX 训练了一遍,按惯用写法写(`mlx.nn` 的层、MLX 内置的带因果掩码的快速注意力、它的 AdamW,整个更新过 `mx.compile`),参数个数完全相同。两边在同一个进程里轮着量,每个配置 5 轮:batch 64,随机数据,单位是每秒多少步。MLX 的版本很要紧:MLX 从 0.30.0(2025 年 11 月)起就支持 M5 的 Neural Accelerator,用的是同一个 `matmul2d`。第一张表对的是 MLX 0.32.5,量的时候(2026-12-06)的最新版;第二张表对的是 0.29.3,最初做这个对比时装的版本,那时 MLX 还没有这项支持。
+
+对 MLX 0.32.5(Python 3.14.6,numpy 2.5.5):
+
+| 变体 | 默认配置 | 第二行的配置 | 第三行的配置 |
+|:--|--:|--:|--:|
+| OpenCUDA,`half`(混合精度) | 430.2 | 127.2 | 16.39 |
+| OpenCUDA,`mpp`(float32) | 113.6 | 28.6 | 3.61 |
+| MLX 0.32.5,float32 | 242.0 | 58.5 | 9.67 |
+| MLX 0.32.5,float32,compiled | 317.7 | 65.6 | 9.99 |
+| MLX 0.32.5,bfloat16,compiled | 397.7 | 110.0 | 16.50 |
+| MLX 0.32.5,float16,compiled(loss 变成 NaN) | 403.3 | 110.9 | 16.64 |
+
+对 MLX 0.29.3(Python 3.9.13,numpy 2.0.2):
 
 | 变体 | 默认配置 | 第二行的配置 | 第三行的配置 |
 |:--|--:|--:|--:|
 | OpenCUDA,`half`(混合精度) | 422.0 | 125.7 | 16.57 |
 | OpenCUDA,`mpp`(float32) | 113.9 | 28.4 | 3.63 |
-| MLX,float32 | 114.4 | 34.0 | 5.53 |
-| MLX,float32,compiled | 134.7 | 36.7 | 6.20 |
-| MLX,bfloat16,compiled | 153.0 | 45.9 | 7.66 |
-| MLX,float16,compiled(loss 变成 NaN) | 156.7 | 46.4 | 7.68 |
+| MLX 0.29.3,float32 | 114.4 | 34.0 | 5.53 |
+| MLX 0.29.3,float32,compiled | 134.7 | 36.7 | 6.20 |
+| MLX 0.29.3,bfloat16,compiled | 153.0 | 45.9 | 7.66 |
+| MLX 0.29.3,float16,compiled(loss 变成 NaN) | 156.7 | 46.4 | 7.68 |
 
-输入是 16 位时,OpenCUDA 是 MLX(bfloat16)的 2.76、2.74、2.16 倍。float32 时反过来:compiled 的 MLX 是 `mpp` 的 1.18、1.29、1.71 倍。优势来自 half 的 `matmul2d` 这条路径和围绕它做的那些事:换成 16 位,MLX 在这里快 1.14 到 1.25 倍,OpenCUDA 快 3.7 到 4.6 倍。
+对最新的 MLX,16 位下 `half` 这条路径在两个小配置上略快、最大的配置上持平:两遍里它是 MLX(bfloat16)的 1.08 到 1.11、1.15 到 1.16、0.99 到 1.01 倍。float32 时,compiled 的 MLX 是 `mpp` 的 2.7 到 2.8、2.3、2.8 倍。对旧的 MLX 0.29.3,16 位下的倍数是 2.76、2.74、2.16;换成最新版之后这个差距就没有了:MLX 自己的 bfloat16 速度在这里是 0.29.3 时的 2.2 到 2.6 倍。这两个版本之间 MLX 加了对 Neural Accelerator 的支持,多半是这个原因,但这里没有单独验证。`half` 那一行比上面几张表略低(最大的配置四遍都是 16.4 到 16.6,上面是 16.97),原因也没查明。
 
-这个对比有它自己的限制。两边数值上不等价:MLX 把参数整个存成 16 位,OpenCUDA 的参数和梯度仍是 float32,只把矩阵乘的输入舍成 half。MLX 这一版是写 OpenCUDA 的同一个模型写的,不是 MLX 的开发者调过的,新版 MLX 也可能已经用上同一个 primitive。PyTorch 的 Metal 后端没有量。脚本和完整跑两遍的原始结果在 [`paper/bench/`](paper/bench/);表里是第二遍的数,两遍相差不超过 2.4%。half 那一行比上面几张表略低,是因为量的时候有个后台进程占着约 6% 的 GPU。讲整个项目的论文草稿在 [`paper/opencuda.pdf`](paper/opencuda.pdf)(英文)。
+float32 那几行不能当成同一种算法在比。MLX 0.32.5 调 `matmul2d` 时打开了 `relaxed_precision`,OpenCUDA 没开。本机实测([`paper/bench/mlx_matmul_error.py`](paper/bench/mlx_matmul_error.py)):两个 2048 × 2048 的随机矩阵做 float32 相乘,MLX 0.32.5 的相对误差是 7.7e-4,MLX 0.29.3 和 CPU 上的 numpy 是 8.1e-7;把两个输入先舍成 half 再精确相乘是 2.9e-4。量的只是这种方阵相乘,不是训练里出现的那些形状;float32 的差距里有多少来自这一点也没量。另外 `mpp` 本来就是 OpenCUDA 两条路径里优化得少的那条:注意力用的是朴素的批量矩阵乘,后面几版的合并大多只做在 half 路径上。
+
+这个对比有它自己的限制。两边数值上不等价:MLX 把参数整个存成 16 位;OpenCUDA 的参数、优化器状态和参数梯度仍是 float32,矩阵乘的输入舍成 half,有几块中间量只存 half;MLX 的 AdamW 默认不做偏差修正,OpenCUDA 做。MLX 这一版是写 OpenCUDA 的同一个模型写的,不是 MLX 的开发者调过的。PyTorch 的 Metal 后端没有量。脚本和每个 MLX 版本各完整跑两遍的原始结果在 [`paper/bench/`](paper/bench/);0.32.5 那张表是两遍里的第一遍(两遍相差不超过 4.4%),0.29.3 那张是第二遍(不超过 2.5%)。讲整个项目的论文草稿在 [`paper/opencuda.pdf`](paper/opencuda.pdf)(英文)。
 
 代价和局限:
 
@@ -798,7 +813,7 @@ python3 -B examples/words.py
 - **数据。** A、B、C 在内存里都是 float32。第 7 级在 GPU 上把 A、B 舍入成 half,时间含这次转换。
 - **计时。** 连续提交 20 次、最后等一次,墙钟时间除以 20。对八级来说,这个数比它们的 GPU 时间(基准测试的主指标)低 0.1%–2.7%。
 - **采样。** 每个数是 6 批的中位数:完整运行 2 遍 × 每遍 3 批,每个点先预热 0.3 秒。numpy 是同步的,它的值是每遍 20 次计时调用的平均,一共 2 个值。
-- **参照点。** MLX 和 numpy 是用同样方法计时的别的软件,不算阶梯的一级。MLX 一批里的 20 次互不依赖,在 GPU 上可能重叠;阶梯的 20 次都写同一个 C,一个接一个跑。所以别把这张图读成「mpp 比 MLX 快」:换成每次调完就等的计时,顺序就反过来,mpp 是 10,953,MLX 是 10,602。
+- **参照点。** MLX 和 numpy 是用同样方法计时的别的软件,不算阶梯的一级。MLX 一批里的 20 次互不依赖,在 GPU 上可能重叠;阶梯的 20 次都写同一个 C,一个接一个跑。所以别把这张图读成「mpp 比 MLX 快」:换成每次调完就等的计时,顺序就反过来,mpp 是 10,953,MLX 是 10,602。以上都是 MLX 0.29.3。同样每次调完就等,MLX 0.32.5 的 float32 是 28,019(开着 `relaxed_precision`,误差更大,见[训练速度](#训练速度)一节),bfloat16 是 36,050。
 
 各个尺寸,同样的计时(GFLOP/s,中位数):
 
@@ -905,7 +920,7 @@ python3 -m pytest tests/test_matmul_ladder.py -q
 - **Neural Accelerator 只是推断,从没观测到。** 说 `mpp_half` 用上了 M5 的 Neural Accelerator,依据只有它的吞吐和一个不在仓库里的 half FMA 微基准的对比。GPT 训练默认用的 `half.metal` 是同一个 `matmul2d`,同样只是推断。测试机上的 `MTLDevice.counterSets` 只有时间戳,系统也没有接口报告加速器有没有被用上。把它当成一个有一次测量支撑的猜测。
 - **GPT 的训练速度表是单独量的。** [训练速度](#训练速度)里每秒多少步那张表用随机数据,量的脚本不在仓库里;和 nanoGPT 的对比用的是它 README 里的说法,两边的数据、词表和结构都不同。
 - **`matmul2d` 会静默算错。** [aditvenk/mpp-bad-examples](https://github.com/aditvenk/mpp-bad-examples) 报告:tile(一组线程交给 `matmul2d` 算的那一块 C)有一边到 256 或 512 时,某些 SIMD-group 个数下结果全错甚至是 NaN,不报任何错。在测试机(M5 Max)上照它的写法复现过。本仓库只用 64×64 的 tile 配 4 个 SIMD-group,落在报告认为正确的范围里(两边都不超过 128),复核时反复跑了五千多次没出过错。不过报告没测过本仓库这种调用写法。
-- **全部数字只来自一台机器。** M5 Max,macOS 27.2.1,Python 3.9.13,numpy 2.0.2,pyobjc-core 11.1,MLX 0.29.3。别的芯片和系统没测过。GPU 频率随温度和负载变,Metal 不让应用锁频。
+- **全部数字只来自一台机器。** M5 Max,macOS 27.2.1,Python 3.9.13,numpy 2.0.2,pyobjc-core 11.1,MLX 0.29.3;唯一的例外是和 MLX 0.32.5 的对比,那是在 Python 3.14.6、numpy 2.5.5、pyobjc-core 11.1 下跑的。别的芯片和系统没测过。GPU 频率随温度和负载变,Metal 不让应用锁频。
 - **小尺寸测的是开销。** N = 256 时 Python 提交一次比 GPU 算一次还久,数字以提交开销为主,说明不了 kernel 的快慢。
 - **CUDA 一侧没在 NVIDIA 硬件上跑过。** 本仓库里的 CUDA 写法都没被 nvcc 编译过,也没在 NVIDIA GPU 上跑过。`wmma` 和 cuBLASDx 的示意根本没编译过。
 - **强化学习:一个环境,一种算法。** 只有 CartPole 和 REINFORCE:没有别的环境,没有 critic,没有 PPO。

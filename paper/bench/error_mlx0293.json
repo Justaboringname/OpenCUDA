@@ -1,0 +1,15 @@
+{
+ "mlx": "0.29.3",
+ "relative_error": {
+  "512": {
+   "mlx float32 (GPU)": 4.0695666123759433e-07,
+   "numpy float32 (CPU)": 4.0695666123759433e-07,
+   "inputs rounded to half, float64 product": 0.0002930133191935023
+  },
+  "2048": {
+   "mlx float32 (GPU)": 8.105145382787001e-07,
+   "numpy float32 (CPU)": 8.105145382787001e-07,
+   "inputs rounded to half, float64 product": 0.0002936787899920162
+  }
+ }
+}

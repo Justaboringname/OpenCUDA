@@ -513,20 +513,35 @@ The counterparts in PyTorch and CUDA, from the docstrings of `layer4_half.py` an
 
 **Compared with nanoGPT.** nanoGPT's README says its shakespeare-char configuration (6 layers, 6 heads, width 384, context 256, batch 64, about 10.65 million parameters) trains 5,000 steps in about 3 minutes on one A100, about 28 steps per second, using PyTorch 2's compilation and bf16. That is its own published figure, not something measured here. The third row of the table is about the same size (10.81 million parameters; no dropout, no weight sharing between the output layer and the embedding, a vocabulary of 81), and runs at 16.97 steps per second, about 60% of that; it was 9.4 when mixed precision first went in, and about 0.8 before. The data, the vocabulary and the details of the structure differ, so read it only as an order of magnitude.
 
-**Compared with MLX on the same machine.** The same architecture was also trained in MLX 0.29.3, written the usual way (`mlx.nn` layers, MLX's built-in fast attention with a causal mask, its AdamW, and `mx.compile` over the whole update), with the same parameter counts. Both ran in one process and were timed in turn, five rounds per size: batch 64, random data, steps per second.
+**Compared with MLX on the same machine.** The same architecture was also trained in MLX, written the usual way (`mlx.nn` layers, MLX's built-in fast attention with a causal mask, its AdamW, and `mx.compile` over the whole update), with the same parameter counts. Both ran in one process and were timed in turn, five rounds per size: batch 64, random data, steps per second. The MLX version matters: MLX has supported M5's Neural Accelerators since 0.30.0 (November 2025), through the same `matmul2d` primitive. The first table is against MLX 0.32.5, the current release when it was measured (December 6, 2026). The second is against 0.29.3, the version this comparison was first made with, which predates that support.
+
+Against MLX 0.32.5 (Python 3.14.6, numpy 2.5.5):
+
+| Variant | Default settings | Second row's settings | Third row's settings |
+|:--|--:|--:|--:|
+| OpenCUDA, `half` (mixed precision) | 430.2 | 127.2 | 16.39 |
+| OpenCUDA, `mpp` (float32) | 113.6 | 28.6 | 3.61 |
+| MLX 0.32.5, float32 | 242.0 | 58.5 | 9.67 |
+| MLX 0.32.5, float32, compiled | 317.7 | 65.6 | 9.99 |
+| MLX 0.32.5, bfloat16, compiled | 397.7 | 110.0 | 16.50 |
+| MLX 0.32.5, float16, compiled (the loss becomes NaN) | 403.3 | 110.9 | 16.64 |
+
+Against MLX 0.29.3 (Python 3.9.13, numpy 2.0.2):
 
 | Variant | Default settings | Second row's settings | Third row's settings |
 |:--|--:|--:|--:|
 | OpenCUDA, `half` (mixed precision) | 422.0 | 125.7 | 16.57 |
 | OpenCUDA, `mpp` (float32) | 113.9 | 28.4 | 3.63 |
-| MLX, float32 | 114.4 | 34.0 | 5.53 |
-| MLX, float32, compiled | 134.7 | 36.7 | 6.20 |
-| MLX, bfloat16, compiled | 153.0 | 45.9 | 7.66 |
-| MLX, float16, compiled (the loss becomes NaN) | 156.7 | 46.4 | 7.68 |
+| MLX 0.29.3, float32 | 114.4 | 34.0 | 5.53 |
+| MLX 0.29.3, float32, compiled | 134.7 | 36.7 | 6.20 |
+| MLX 0.29.3, bfloat16, compiled | 153.0 | 45.9 | 7.66 |
+| MLX 0.29.3, float16, compiled (the loss becomes NaN) | 156.7 | 46.4 | 7.68 |
 
-With 16-bit inputs, OpenCUDA is 2.76, 2.74 and 2.16 times as fast as MLX in bfloat16. In float32 it is the other way round: compiled MLX is 1.18, 1.29 and 1.71 times as fast as `mpp`. The advantage comes from the half `matmul2d` path and the work done around it: going to 16 bits makes MLX 1.14 to 1.25 times faster here, and OpenCUDA 3.7 to 4.6 times.
+Against current MLX in 16 bits, the `half` path is slightly faster at the two smaller sizes and level at the largest: over the two runs it is 1.08 to 1.11, 1.15 to 1.16 and 0.99 to 1.01 times as fast as MLX in bfloat16. In float32, compiled MLX is 2.7 to 2.8, 2.3 and 2.8 times as fast as `mpp`. Against the old MLX 0.29.3 the 16-bit ratios were 2.76, 2.74 and 2.16. That gap is gone with the current version: MLX's own bfloat16 speed here is 2.2 to 2.6 times what it was in 0.29.3. The releases in between added MLX's Neural Accelerator support, which is the likely reason; that was not isolated here. The `half` rows read a little lower than in the tables above (16.4 to 16.6 against 16.97 at the largest size, in all four runs); the cause was not isolated either.
 
-This comparison has limits of its own. The two are not numerically the same: MLX stores the parameters in 16 bits, while OpenCUDA keeps parameters and gradients in float32 and rounds only the inputs of matrix multiplies. The MLX code was written by the same model that wrote OpenCUDA, not tuned by MLX's developers, and a newer MLX may use the same primitive. PyTorch's Metal backend was not measured. The script and the raw results of two full runs are in [`paper/bench/`](paper/bench/); the table is the second run, and the two agree within 2.4%. The half row reads a little lower than in the tables above because a background process was using about 6% of the GPU during these runs. A draft paper about the whole project is in [`paper/opencuda.pdf`](paper/opencuda.pdf).
+The float32 rows should not be read as like for like. MLX 0.32.5 calls `matmul2d` with its `relaxed_precision` option on, which OpenCUDA leaves off. Measured on this machine ([`paper/bench/mlx_matmul_error.py`](paper/bench/mlx_matmul_error.py)), the float32 product of two random 2048 × 2048 matrices has a relative error of 7.7e-4 in MLX 0.32.5, against 8.1e-7 in MLX 0.29.3 and in numpy on the CPU; rounding both inputs to half before an exact product gives 2.9e-4. Only these square products were measured, not the shapes that occur in training, and how much of the float32 gap this accounts for was not measured. `mpp` is also the less optimized of OpenCUDA's two paths: its attention uses the plain batched multiply, and most of the later fusions exist only on the half path.
+
+This comparison has limits of its own. The two are not numerically the same: MLX stores the parameters in 16 bits, while OpenCUDA keeps parameters, optimizer state and parameter gradients in float32, rounds the inputs of matrix multiplies to half and keeps some intermediates in half only; MLX's AdamW applies no bias correction by default, and OpenCUDA's does. The MLX code was written by the same model that wrote OpenCUDA, not tuned by MLX's developers. PyTorch's Metal backend was not measured. The scripts and the raw results of two full runs per MLX version are in [`paper/bench/`](paper/bench/); the 0.32.5 table is the first of its two runs (the two agree within 4.4%), and the 0.29.3 table is the second of its two (within 2.5%). A draft paper about the whole project is in [`paper/opencuda.pdf`](paper/opencuda.pdf).
 
 Costs and limits:
 
@@ -800,7 +815,7 @@ How these were measured:
 - **Data.** A, B and C are float32 in memory. Level 7 rounds A and B to half on the GPU, and its time includes that conversion.
 - **Timing.** 20 calls are submitted back to back, with one wait at the end; the wall clock is divided by 20. For the eight levels this is 0.1–2.7% below their GPU time, which is the benchmark's main metric.
 - **Samples.** Each number is the median of 6 batches: 2 full runs × 3 batches, with 0.3 s of warm-up before each point. numpy is synchronous, so its value is the mean of 20 timed calls per run, 2 values in all.
-- **Reference points.** MLX and numpy are other software timed the same way, not ladder levels. MLX's 20 calls are independent of each other and may overlap on the GPU, while the ladder's 20 calls all write the same C and run one after another. So don't read the figure as "mpp beats MLX". Timed one call at a time, waiting after each, the order flips: 10,953 for mpp against 10,602 for MLX.
+- **Reference points.** MLX and numpy are other software timed the same way, not ladder levels. MLX's 20 calls are independent of each other and may overlap on the GPU, while the ladder's 20 calls all write the same C and run one after another. So don't read the figure as "mpp beats MLX". Timed one call at a time, waiting after each, the order flips: 10,953 for mpp against 10,602 for MLX. All of this is MLX 0.29.3. Timed one call at a time, MLX 0.32.5 measures 28,019 in float32, with `relaxed_precision` on and a larger error (see [Training speed](#training-speed)), and 36,050 in bfloat16.
 
 The same timing at every size (GFLOP/s, median):
 
@@ -909,7 +924,7 @@ Read these before quoting any number from this repo.
 - **Neural Accelerators are inferred, never observed.** That `mpp_half` uses M5's Neural Accelerators is inferred only from its throughput against a half-FMA microbenchmark that is not in the repo. The `half.metal` that GPT training uses by default is the same `matmul2d`, so the same goes for it. On the test machine `MTLDevice.counterSets` offers only timestamps, and no system interface reports accelerator use. Treat it as a guess backed by one measurement.
 - **The GPT training-speed table was measured separately.** The steps-per-second table under [Training speed](#training-speed) uses random data, and the script that measured it is not in the repo; the comparison with nanoGPT uses the figure from its README, and the data, vocabulary and structure differ.
 - **`matmul2d` can silently compute wrong results.** [aditvenk/mpp-bad-examples](https://github.com/aditvenk/mpp-bad-examples) reports that tiles with a side of 256 or 512 give wrong results, or NaN, at some SIMD-group counts, with no error. That was reproduced on the test machine (an M5 Max) with the report's method. This repo only uses a 64×64 tile with 4 SIMD-groups, inside the range the report found correct (both sides ≤ 128), and it ran more than 5,000 times during review without an error. The report did not test this exact style of call, though.
-- **All numbers come from one machine.** An M5 Max with macOS 27.2.1, Python 3.9.13, numpy 2.0.2, pyobjc-core 11.1 and MLX 0.29.3. Other chips and systems were not tested. GPU clocks change with temperature and load, and Metal doesn't let an app lock them.
+- **All numbers come from one machine.** An M5 Max with macOS 27.2.1, Python 3.9.13, numpy 2.0.2, pyobjc-core 11.1 and MLX 0.29.3; the one exception is the comparison with MLX 0.32.5, which ran in Python 3.14.6 with numpy 2.5.5 and pyobjc-core 11.1. Other chips and systems were not tested. GPU clocks change with temperature and load, and Metal doesn't let an app lock them.
 - **Small sizes measure overhead.** At N = 256 submitting a call from Python takes longer than the GPU work, so the numbers are dominated by submission overhead and say little about the kernels.
 - **The CUDA side never ran on NVIDIA hardware.** None of the CUDA in this repo was compiled by nvcc or run on an NVIDIA GPU. The `wmma` and cuBLASDx sketches were not compiled at all.
 - **RL: one environment, one algorithm.** Only CartPole and REINFORCE: no other environments, no critic, no PPO.

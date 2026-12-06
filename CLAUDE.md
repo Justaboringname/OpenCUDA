@@ -1,6 +1,6 @@
 # OpenCUDA — CLAUDE.md
 
-_Last updated: 2026-12-05_
+_Last updated: 2026-12-06_
 
 项目名是 **OpenCUDA**（2026-12-03 用户定的；连写，中间没有空格，用户当天专门纠正过「Open CUDA」的写法）。Python 包名 `opencuda`，本地目录是 `~/Projects/OpenCUDA`（2026-12-03 晚从 `~/Projects/shuqie` 改名；`shuqie`「竖切」是早先的工作名）。CUDA 是 NVIDIA 商标。
 
@@ -14,7 +14,7 @@ _Last updated: 2026-12-05_
 
 **`HOW_IT_WAS_BUILT.md`（2026-12-05 加，英文）。** 讲这个项目是怎么做出来的：分工、时间线、大配置从 A100 的约 3% 到约 61% 的表、每一轮的做法、用户起作用和模型出错的地方。**不放用户的原话 prompt，也不逐条列 prompt**（用户当天明确要求）：只说发了四十几条消息、没有给具体的实现指令、只是让它不断优化；关于用户那一侧不要讲太多，要提就转述。里面的数字（步/秒、行数、测试数）改了性能或代码之后要跟着改。README 里按部分写的行数（核心约 2,760、GPT 约 980、强化学习约 570、混合精度约 2,610）同一天按第 7 版之后的实际行数改过。
 
-**`paper/`（2026-12-05 加）。** `opencuda.tex` / `opencuda.pdf` 是讲整个项目的论文草稿（英文，另一个会话里的 Mythos 5.2 写的），`bench/gpt_train_bench.py` 和两份 `results_run*.json` 是同一台机器上和 MLX 0.29.3 的训练速度对比。结论：16 位输入时 OpenCUDA 的 half 是 MLX（bfloat16，compiled）的 2.76 / 2.74 / 2.16 倍（S / M / L：422.0 / 125.7 / 16.57 对 153.0 / 45.9 / 7.66）；float32 时反过来，compiled 的 MLX 是 `mpp` 的 1.18 / 1.29 / 1.71 倍。两遍最大相差 2.4%（主会话核过脚本和原始结果，没有重跑）。README 两个语言版里「同一台机器上和 MLX 比」那段是脚本从 `results_run2.json` 读数生成的；`HOW_IT_WAS_BUILT.md` 里有一小节摘要。要守的几条：对外必须带上三个限定（两边数值上不等价；MLX 那版是同一个模型写的、不是 MLX 开发者调的；PyTorch 的 Metal 后端没量），不许写成「比 MLX 快」而不说 float32 时更慢；作者栏用的是公开 ID（Justaboringname / Independent），日期行标着 Draft，要换成真名或投稿得用户说；重新生成 PDF 用 `tectonic --only-cached opencuda.tex`（不联网）。
+**`paper/`（2026-12-05 加，2026-12-06 重跑并改写）。** `opencuda.tex` / `opencuda.pdf` 是讲整个项目的论文草稿（英文，另一个会话里的 Mythos 5.2 写的）。`bench/gpt_train_bench.py` 是同一台机器上和 MLX 的训练速度对比：`results_run*.json` 对的是 MLX 0.29.3（anaconda 的 Python 3.9.13），`results_mlx0325_run*.json` 对的是 MLX 0.32.5（项目里 `.venv`，Python 3.14.6、numpy 2.5.5、pyobjc-core 11.1，经用户同意装的，不进 git）。**12-06 查实：最初的对比用的 0.29.3 是 2025-10 的旧版，MLX 从 0.30.0（2025-11）起就支持 M5 的 Neural Accelerator（同一个 `matmul2d`）。** 对 0.32.5 的结论（S / M / L）：16 位下 half 是 MLX（bfloat16，compiled）的 1.08～1.11 / 1.15～1.16 / 0.99～1.01 倍（430.2 / 127.2 / 16.39 对 397.7 / 110.0 / 16.50），两个小配置略快、最大的持平；float32 时 compiled 的 MLX 是 `mpp` 的 2.7～2.8 / 2.3 / 2.8 倍。对 0.29.3 的旧数（2.76 / 2.74 / 2.16 倍）只能当「对一个没用上加速器路径的旧版」讲。MLX 0.32.5 的 float32 矩阵乘打开了 `matmul2d` 的 `relaxed_precision`（源码 `steel/gemm/nax.h`；本机实测相对误差 7.7e-4，0.29.3 和 numpy 是 8.1e-7，输入先舍成 half 是 2.9e-4，脚本 `bench/mlx_matmul_error.py`），所以 float32 那几行不能当成同一种算法在比（只量了方阵相乘，没量训练里的形状；差距里有多少来自这一点也没量）。差距消失「是因为 MLX 用上了 Neural Accelerator」只能写成很可能、没有单独验证（没量 0.30.x，也没关掉那条路径对比），和 Neural Accelerator 一律只写「推断」是同一条规矩。这个脚本里 L 的 half 四遍都是 16.4～16.6，低于速度表的 16.97，原因没查明（12-06 开跑前 GPU 占用读到 0%，所以不是之前说的后台负载）。`bench/mlx_matmul_probe.py` 量 MLX 的矩阵乘吞吐（N = 2048：0.29.3 三种精度都约 10.7～10.9 TFLOP/s；0.32.5 float32 28.0、bfloat16 36.1）。README 两个语言版里「同一台机器上和 MLX 比」那段和 `HOW_IT_WAS_BUILT.md` 的小节 12-06 已照新结果手改（没有生成脚本）。要守的几条：对外必须带上限定（MLX 的版本；两边数值上不等价；MLX 那版是同一个模型写的、不是 MLX 开发者调的；PyTorch 的 Metal 后端没量），不许不带 MLX 版本和这些限定就写「比 MLX 快」（16 位下的说法是：对 0.32.5，两个小配置快 8%～16%，最大的持平）；量框架对比前先查装的是不是最新版；作者栏用的是公开 ID（Justaboringname / Independent），日期行标着 Draft，要换成真名或投稿得用户说；重新生成 PDF 用 `tectonic --only-cached opencuda.tex`（不联网；缓存里没有 lmsy7、lmsy8，上标里别用数学符号）。论文另外按两轮独立复核改过（12 倍的归因、A100「至多约 60%」、精度描述、哪些脚本没留下来等），改之前先读 tex 里的 Limitations。
 
 ## 这是什么
 

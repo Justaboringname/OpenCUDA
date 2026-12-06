@@ -50,16 +50,16 @@ Round 2 only changed the default backend of the CartPole example (43 seconds to 
 
 ## Against MLX on the same machine
 
-The same GPT was also written in MLX 0.29.3 and timed in the same process, on the same M5 Max. Steps per second at the largest size:
+The same GPT was also written in MLX and timed in the same process, on the same M5 Max. Steps per second at the largest size, against MLX 0.32.5 (the current release on December 6, 2026):
 
 | | Steps per second |
 |---|---|
-| OpenCUDA, mixed precision | 16.57 |
-| MLX, bfloat16, compiled | 7.66 |
-| MLX, float32, compiled | 6.20 |
-| OpenCUDA, float32 | 3.63 |
+| MLX, bfloat16, compiled | 16.50 |
+| OpenCUDA, mixed precision | 16.39 |
+| MLX, float32, compiled | 9.99 |
+| OpenCUDA, float32 | 3.61 |
 
-Across the three sizes, OpenCUDA's mixed-precision path is 2.2 to 2.8 times as fast as MLX in bfloat16, and its float32 path is 1.2 to 1.7 times slower than MLX in float32. The advantage is the half-precision `matmul2d` path and the work done around it, not the framework as a whole. The MLX code was written by the same model, not tuned by MLX's developers, and the two are not numerically the same. The full table and its limits are in the [README](README.md#training-speed); the script and raw results are in [`paper/bench/`](paper/bench/).
+Across the three sizes, OpenCUDA's mixed-precision path is 8% to 16% faster than MLX in bfloat16 at the two smaller sizes and level at the largest, and its float32 path is 2.3 to 2.8 times slower than MLX in float32. The float32 comparison should not be read as like for like: MLX 0.32.5 sets the relaxed-precision option of `matmul2d`, and its float32 product of two 2048 × 2048 matrices has a measured relative error of 7.7e-4, against 8.1e-7 for an ordinary float32 product. This comparison was first made against MLX 0.29.3, which predates MLX's support for M5's Neural Accelerators; against that version OpenCUDA was 2.2 to 2.8 times as fast in 16 bits. That gap is gone with the current version; the added support is the likely reason, though it was not isolated. The 16.39 here is lower than the 16.97 in the table above; all four runs of this benchmark measured 16.4 to 16.6, and the cause was not isolated. The MLX code was written by the same model, not tuned by MLX's developers, the two are not numerically the same, and PyTorch's Metal backend was not measured. The full tables and their limits are in the [README](README.md#training-speed); the scripts and raw results are in [`paper/bench/`](paper/bench/).
 
 A draft paper covering all of this is in [`paper/opencuda.pdf`](paper/opencuda.pdf).
 
